@@ -1,0 +1,235 @@
+{
+	"id": "roam",
+	"name": "Roam Research",
+	"version": "0.3.0",
+	"min_gety_app_version": "0.5.1",
+	"capabilities": [
+		"data-source"
+	],
+	"entry": "dist/main.js",
+	"icon": "icon.svg",
+	"description": "把 Roam Research 的页面和每日笔记索引成可搜索的 Gety 文档，一页一文档；支持图片 OCR 策略收敛自动清理。",
+	"author": {
+		"name": "buildaworld"
+	},
+	"schedule": {
+		"strategy": "interval",
+		"interval_seconds": 300
+	},
+	"doc_link": {
+		"kind": "url",
+		"field": "url"
+	},
+	"config": {
+		"fields": [
+			{
+				"id": "graph",
+				"title": "图谱名称",
+				"type": "text",
+				"required": true,
+				"description": "与 Roam 网址中的图谱名完全一致，例如 roam://#/app/demo/page/abc123 里的 demo。"
+			},
+			{
+				"id": "api_token",
+				"title": "图谱 API Token",
+				"type": "password",
+				"required": true,
+				"description": "以 roam-graph-token- 开头的只读 Token。在 Roam 的 Settings -> Graph -> API tokens 里创建，需要图谱管理员权限。"
+			},
+			{
+				"id": "include_daily_notes",
+				"title": "包含 Daily Notes",
+				"type": "checkbox",
+				"required": false,
+				"default_value": true,
+				"description": "除普通页面外，也索引每日笔记页。"
+			},
+			{
+				"id": "namespace",
+				"title": "命名空间过滤",
+				"type": "text",
+				"required": false,
+				"default_value": "",
+				"description": "只索引该命名空间下的页面，例如填入 project 会匹配 [[project/page]]，但不会匹配 [[project-notes]]。留空表示索引整个图谱。修改后需要重建。"
+			},
+			{
+				"id": "open_target",
+				"title": "打开链接方式",
+				"type": "dropdown",
+				"required": false,
+				"default_value": "desktop",
+				"description": "搜索结果用哪个 Roam 客户端打开。「桌面端」走 roam:// 协议并跳到具体块；「网页版」走 roamresearch.com，没装客户端的机器也能用。两种链接都会记进 metadata。",
+				"options": [
+					{
+						"value": "desktop",
+						"label": "桌面应用 (roam://)"
+					},
+					{
+						"value": "web",
+						"label": "网页版 (roamresearch.com)"
+					}
+				]
+			},
+			{
+				"id": "page_mode",
+				"title": "同步模式",
+				"type": "dropdown",
+				"required": false,
+				"default_value": "full",
+				"description": "页面发现方式。「全量重扫」会重读所有页面，也是唯一能发现探针窗口外删除的模式；「优先新页面」只在两次全量之间读新建页面。",
+				"options": [
+					{
+						"value": "full",
+						"label": "全量重扫（推荐）"
+					},
+					{
+						"value": "new_pages",
+						"label": "优先新页面"
+					}
+				]
+			},
+			{
+				"id": "rescan_interval_polls",
+				"title": "全量重扫间隔",
+				"type": "number",
+				"required": false,
+				"default_value": 24,
+				"description": "只对「优先新页面」模式生效：每隔多少次轮询做一次全量重扫，用来发现编辑和删除。"
+			},
+			{
+				"id": "enable_deletes",
+				"title": "同步删除页面",
+				"type": "checkbox",
+				"required": false,
+				"default_value": true,
+				"description": "页面在 Roam 里不存在后，从 Gety 中删除对应文档。只在完成过一次全量页面索引后才生效。"
+			},
+			{
+				"id": "extract_attachments",
+				"title": "索引 Roam 附件",
+				"type": "checkbox",
+				"required": false,
+				"default_value": true,
+				"description": "下载 Roam 托管的文件（图片、PDF、Office 文档）并索引其文字。指向其他服务的链接只作为元数据记录。"
+			},
+			{
+				"id": "ocr_mode",
+				"title": "附件解析范围",
+				"type": "dropdown",
+				"required": false,
+				"default_value": "images",
+				"description": "文件由 Gety 内置引擎读取。「关闭」只按元数据索引并自动清理已索引附件；「图片 + 文档」（默认）全部解析；「仅文档」跳过图片并自动清理历史图片附件文档。",
+				"options": [
+					{
+						"value": "images",
+						"label": "图片 + 文档"
+					},
+					{
+						"value": "pdf",
+						"label": "仅文档"
+					},
+					{
+						"value": "off",
+						"label": "关闭（只记元数据）"
+					}
+				]
+			},
+			{
+				"id": "staging_path",
+				"title": "暂存目录",
+				"type": "text",
+				"required": false,
+				"default_value": "~/.gety-roam-staging",
+				"description": "本地引擎索引的目录。文件只在一次解析期间写入，解析完即删除。"
+			},
+			{
+				"id": "max_staging_files",
+				"title": "暂存文件上限",
+				"type": "number",
+				"required": false,
+				"default_value": 10,
+				"description": "暂存目录里同时最多放多少个文件。每个文件既是磁盘上一个文件，也是索引队列里的一条记录。"
+			},
+			{
+				"id": "max_file_size_mb",
+				"title": "单个附件上限 (MB)",
+				"type": "number",
+				"required": false,
+				"default_value": 50,
+				"description": "单个附件允许的最大体积。解析完成前文件会驻留内存，所以这是内存峰值的真实上限；填 0 或非法值表示使用默认值。"
+			},
+			{
+				"id": "native_wait_seconds",
+				"title": "本地等待时长 (秒)",
+				"type": "number",
+				"required": false,
+				"default_value": 10,
+				"description": "单个文件等待本地引擎多久，超时就留到下一次轮询重试。引擎按自己的节奏索引，等待短是正常的。"
+			},
+			{
+				"id": "attachment_poll_cap",
+				"title": "每轮附件数",
+				"type": "number",
+				"required": false,
+				"default_value": 300,
+				"description": "一次轮询最多下载并解析多少个附件。解析很慢，这个值限制单轮工作量，剩下的下一轮继续。引擎快时可以调大。"
+			},
+			{
+				"id": "attachment_concurrency",
+				"title": "附件并发数",
+				"type": "number",
+				"required": false,
+				"default_value": 12,
+				"description": "同时下载并解析多少个附件。大量回填时调大；被引擎限流时调小。上限 32。"
+			}
+		]
+	},
+	"schema": {
+		"extra_gety_indexed_fields": [
+			{
+				"field": "type",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "graph",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "backlinks",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "uid",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "attachment_name",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "attachment_kind",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "page_title",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "linked_pages",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "daily_date",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "namespace",
+				"strategy": "fast_text"
+			},
+			{
+				"field": "namespace_path",
+				"strategy": "fast_text"
+			}
+		]
+	}
+}

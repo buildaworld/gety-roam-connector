@@ -1,0 +1,48 @@
+{
+	"imports": {
+		"@gety-ai/connector-sdk": "./dev/gety-connector-sdk/mod.ts",
+		"esbuild": "npm:esbuild@^0.24.2",
+		"@luca/esbuild-deno-loader": "jsr:@luca/esbuild-deno-loader@^0.11.1"
+	},
+	"tasks": {
+		"build": "deno install --node-modules-dir=manual --quiet && deno run -A scripts/build.ts",
+		"package": "deno run -A scripts/package.ts",
+		"dev": "deno install --node-modules-dir=manual --quiet && deno run -A scripts/build.ts --watch",
+		"check": "deno task generate && deno check src/index.ts scripts/build.ts scripts/package.ts scripts/setup.ts scripts/generate-manifest-config.ts dev/gety-connector-sdk/mod.ts dev/runner.ts src/gen/manifest.d.ts",
+		"generate": "deno run -A scripts/generate-manifest-config.ts",
+		"setup": "deno run -A scripts/setup.ts",
+		"test": "deno test --allow-read --allow-write --allow-env src",
+		"runner": "deno task build && deno run -A --env-file=.env dev/runner.ts",
+		"fix": "deno task fmt && deno task lint:fix",
+		"fmt": "deno fmt",
+		"fmt:check": "deno fmt --check",
+		"lint": "deno lint",
+		"lint:fix": "deno lint --fix",
+		"verify": "deno task fix && deno task check && deno task test && deno task build"
+	},
+	"fmt": {
+		"useTabs": true,
+		"indentWidth": 2,
+		"singleQuote": true,
+		"lineWidth": 80,
+		"exclude": [
+			"dist/",
+			"README.md"
+		]
+	},
+	"lint": {
+		"include": [
+			"src/",
+			"scripts/",
+			"dev/"
+		],
+		"exclude": [
+			"dist/"
+		],
+		"rules": {
+			"tags": [
+				"recommended"
+			]
+		}
+	}
+}
