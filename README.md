@@ -13,25 +13,39 @@
 
 ## 快速安装
 
-要求 Gety 0.5.1 或更高版本。从 GitHub Release 安装：
+要求 Gety 0.5.1 或更高版本。
 
-```bash
-gety connector install --github buildaworld/gety-roam-connector
-```
+### 推荐：通过 Gety 界面安装
 
-安装时直接配置图谱与只读 Token：
+在 Gety 客户端中添加远程 GitHub 连接器，仓库填 `buildaworld/gety-roam-connector`，然后按表单配置：
+
+- **图谱名称**：`roam://#/app/<your-graph-name>/…` 中的图谱名；
+- **图谱 API Token**：Roam 只读 Graph API Token（获取方法见下文）；
+- **附件解析范围（`ocr_mode`）**：推荐选择「仅文档（`pdf`）」，只解析 PDF/Office 附件，跳过图片下载与图片 OCR。
+
+保存后连接器会自动启动首轮全量同步。安装或保存时若提示「此连接器不在沙箱中运行」，属正常预期，详见「关于 Full access 权限说明」。
+
+### 命令行安装
+
+`graph` 与 `api_token` 均为必填项，安装时需一并提供（`--secret api_token` 会交互读取 Token，不会写入命令历史）：
 
 ```bash
 gety connector install --github buildaworld/gety-roam-connector \
-  --set 'graph="your-graph"' \
-  --secret-file api_token=/path/to/roam-token.txt
+  --set 'graph="<your-graph-name>"' \
+  --secret api_token \
+  --set 'ocr_mode="pdf"' \
+  --yes
 ```
 
-也可以安装后在 Gety 的连接器设置界面填写配置，将附件解析范围选为「仅文档（`pdf`）」即可跳过图片。
+只传仓库名而不填必填项会报 `config field graph is required`；也可以安装后在 Gety 的连接器设置界面补填或修改配置。
 
 ### 获取 Roam API Token
 
 在 Roam 中打开 **Settings → Graph → API tokens**，创建一个**只读** Graph API Token（需要图谱管理员权限），填入连接器的 `api_token` 配置项。
+
+## 关于 Full access 权限说明
+
+安装时 Gety 可能提示「此连接器不在沙箱中运行，可以访问你能访问的一切」。这是预期行为：连接器解析 PDF/Office 附件时，需要调用本机 `sqlite3` 与 `gety` CLI 复用 Gety 本地解析引擎，并读写本地暂存目录、读取 Gety 本地数据库。按 Gety 的权限模型，调用外部子进程属于 Full access，无法放入受限沙箱；本仓库源码公开、已脱敏，可在审阅后放心安装。
 
 ## 配置项
 
