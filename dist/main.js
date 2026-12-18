@@ -1020,7 +1020,7 @@ function namespaceOf(title) {
 
 // src/docs.ts
 var MAX_PAGE_CONTENT_BYTES = 4 * 1024 * 1024;
-var PAGE_DOC_VERSION = 3;
+var PAGE_DOC_VERSION = 4;
 var MAX_BLOCK_UIDS_BYTES = 16 * 1024;
 function pageHashInput(content) {
   return `v${PAGE_DOC_VERSION}:${content}`;
@@ -1367,7 +1367,7 @@ function dereference(text, blockText) {
   return text.replace(BLOCK_REF_PATTERN, (match, uid) => {
     const target = blockText.get(uid);
     const excerpt = target == null ? "" : excerptOf(target, uid);
-    return excerpt === "" ? match : `${match} \u21B3 *${excerpt}*`;
+    return excerpt === "" ? match : excerpt;
   });
 }
 function excerptOf(value, ownUid) {

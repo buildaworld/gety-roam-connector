@@ -9,7 +9,7 @@
  * - `{{[[TODO]]}}` / `{{[[DONE]]}}` become task checkboxes,
  * - `^^highlight^^` becomes `==highlight==`,
  * - `#.bg-red-200` style macros are dropped,
- * - `((uid))` block references gain the referenced text after them,
+ * - `((uid))` block references are replaced by their referenced text,
  * - SmartBlock buttons and `{{[[query]]}}` blocks become readable labels,
  * - blocks nested three or more levels deep say which outline they sit in.
  *
@@ -329,10 +329,10 @@ function toAttribute(text: string): string {
 }
 
 /**
- * `((uid))` → `((uid)) ↳ *first words of the block*`.
+ * `((uid))` → first words of the referenced block.
  *
- * The original reference is kept: it is what the author wrote, and two
- * references to the same block should still read as two references.
+ * The expanded text is what the reader needs; an unresolved reference keeps
+ * its uid so no context is lost.
  */
 function dereference(
 	text: string,
@@ -344,7 +344,7 @@ function dereference(
 	return text.replace(BLOCK_REF_PATTERN, (match, uid: string) => {
 		const target = blockText.get(uid);
 		const excerpt = target == null ? '' : excerptOf(target, uid);
-		return excerpt === '' ? match : `${match} ↳ *${excerpt}*`;
+		return excerpt === '' ? match : excerpt;
 	});
 }
 

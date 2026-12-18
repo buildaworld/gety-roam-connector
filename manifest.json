@@ -1,7 +1,7 @@
 {
 	"id": "roam",
 	"name": "Roam Research",
-	"version": "0.3.0",
+	"version": "0.3.1",
 	"min_gety_app_version": "0.5.1",
 	"capabilities": [
 		"data-source"

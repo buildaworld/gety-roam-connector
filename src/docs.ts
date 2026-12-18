@@ -44,8 +44,9 @@ export const MAX_PAGE_CONTENT_BYTES = 4 * 1024 * 1024;
  * v2: `metadata.backlinks` lists the pages that reference this one (it used to
  * hold the uids this page references, self included).
  * v3: `metadata.block_uids` maps rendered 1-based line numbers to block uids.
+ * v4: `((uid))` block references render as their expanded text only.
  */
-export const PAGE_DOC_VERSION = 3;
+export const PAGE_DOC_VERSION = 4;
 
 /**
  * Cap for the `metadata.block_uids` map, in UTF-8 JSON bytes. Gety 0.8.0

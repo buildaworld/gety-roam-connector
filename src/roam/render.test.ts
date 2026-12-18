@@ -112,10 +112,12 @@ Deno.test('renderPageContent dereferences a block reference when it can', () => 
 		[
 			'# Notes',
 			'',
-			'- see ((target1)) ↳ *the quarterly budget line* for numbers',
+			'- see the quarterly budget line for numbers',
 			'',
 		].join('\n'),
 	);
+	assertEquals(content.includes('((target1))'), false);
+	assertEquals(content.includes('↳'), false);
 });
 
 Deno.test('renderPageContent leaves a reference alone when the block is unknown', () => {
@@ -139,8 +141,26 @@ Deno.test('renderPageContent truncates a long excerpt', () => {
 		{ blockText: new Map([['long1', long]]) },
 	);
 
-	const excerpt = /↳ \*(x+…)\.?\*/.exec(content)?.[1] ?? '';
+	const excerpt = /- see (x+…)\.?/.exec(content)?.[1] ?? '';
 	assertEquals(excerpt.length, 201);
+	assertEquals(content.includes('((long1))'), false);
+	assertEquals(content.includes('↳'), false);
+});
+
+Deno.test('a reference whose target has no usable excerpt stays as written', () => {
+	const content = renderPageContent(
+		pageOf([block('a', 'see ((macro1)) here', { order: 0 })]),
+		{ blockText: new Map([['macro1', '{{[[kanban]]}}']]) },
+	);
+	assertEquals(
+		content,
+		[
+			'# Notes',
+			'',
+			'- see ((macro1)) here',
+			'',
+		].join('\n'),
+	);
 });
 
 Deno.test('SmartBlock buttons become labels instead of macro code', () => {
@@ -313,10 +333,9 @@ Deno.test('a block reference is expanded from text the pull carried along', () =
 		refTexts: { historic1: 'the decision we made in March' },
 	};
 	const content = renderPageContent(page);
-	assertEquals(
-		content.includes('((historic1)) ↳ *the decision we made in March*'),
-		true,
-	);
+	assertEquals(content.includes('see the decision we made in March'), true);
+	assertEquals(content.includes('((historic1))'), false);
+	assertEquals(content.includes('↳'), false);
 });
 
 Deno.test('media components become clickable lines', () => {
@@ -358,5 +377,7 @@ Deno.test('a quoted block drops its macros instead of copying them', () => {
 			blockText: new Map([['b4sT1', '{{[[DONE]]}} ship the release']]),
 		},
 	);
-	assertEquals(content.includes('↳ *[DONE] ship the release*'), true);
+	assertEquals(content.includes('see [DONE] ship the release'), true);
+	assertEquals(content.includes('((b4sT1))'), false);
+	assertEquals(content.includes('↳'), false);
 });
