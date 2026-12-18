@@ -237,3 +237,127 @@ export async function readNativeRows(
 function defaultSleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+export type IndexedAttachmentScope = 'all' | 'image';
+
+/** Read-only view of the host database used by attachment cleanup. */
+export type CleanupDatabase = {
+	/** Connector ids matching `type = 'roam'` and `config.graph`. */
+	findConnectorIds(graph: string): Promise<string[]>;
+	/** Indexed attachment docs in scope: all, or only `attachment_kind=image`. */
+	listAttachmentDocIds(
+		connectorId: string,
+		scope: IndexedAttachmentScope,
+	): Promise<string[]>;
+};
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+	return value != null && typeof value === 'object' && !Array.isArray(value)
+		? value as Record<string, unknown>
+		: null;
+}
+
+function parseJsonRecord(value: unknown): Record<string, unknown> | null {
+	if (typeof value === 'string') {
+		try {
+			return asRecord(JSON.parse(value));
+		} catch {
+			return null;
+		}
+	}
+	return asRecord(value);
+}
+
+/**
+ * Find Roam connectors for one graph by pair (`type`, `config.graph`).
+ *
+ * The caller only uses the result when exactly one id matches; zero or many
+ * means skip destructive fallback reconciliation rather than risk deleting a
+ * different connector's documents.
+ */
+export async function findRoamConnectorIds(
+	graph: string,
+	_dbPath: string,
+	run: (sql: string) => Promise<unknown> = (sql) =>
+		runSqliteWithRetry(_dbPath, sql),
+): Promise<string[]> {
+	if (graph === '') return [];
+	const rows = await run(
+		"SELECT id, config FROM connectors WHERE type = 'roam'",
+	);
+	if (!Array.isArray(rows)) return [];
+	const ids = new Set<string>();
+	for (const item of rows) {
+		const row = asRecord(item);
+		if (row == null || typeof row.id !== 'string' || row.id === '') continue;
+		const config = parseJsonRecord(row.config);
+		if (config?.graph !== graph) continue;
+		ids.add(row.id);
+	}
+	return [...ids].sort();
+}
+
+/**
+ * Attachment document ids actually indexed for one connector.
+ *
+ * This is deliberately read-only (`sqlite3 -readonly` via the shared runner) and
+ * exists so cleanup can see documents an interrupted poll wrote without ever
+ * committing their `state.attachment_docs`.
+ */
+export async function listIndexedAttachmentDocIds(
+	connectorId: string,
+	scope: IndexedAttachmentScope,
+	_dbPath: string,
+	run: (sql: string) => Promise<unknown> = (sql) =>
+		runSqliteWithRetry(_dbPath, sql),
+): Promise<string[]> {
+	if (!/^[A-Za-z0-9_]+$/.test(connectorId)) {
+		throw new Error(`Unsafe connector id: ${connectorId}`);
+	}
+	const table = `index_idx_${connectorId}`;
+	let rows: unknown;
+	try {
+		rows = await run(
+			`SELECT id, metadata FROM "${table}" WHERE doc_type = 'roam:attachment'`,
+		);
+	} catch (error) {
+		if (messageOf(error).includes('no such table')) return [];
+		throw error;
+	}
+	if (!Array.isArray(rows)) return [];
+	const ids = new Set<string>();
+	for (const item of rows) {
+		const row = asRecord(item);
+		if (row == null || typeof row.id !== 'string' || row.id === '') continue;
+		if (scope === 'all') {
+			ids.add(row.id);
+			continue;
+		}
+		const metadata = parseJsonRecord(row.metadata);
+		if (metadata?.attachment_kind === 'image') ids.add(row.id);
+	}
+	return [...ids].sort();
+}
+
+/** Production read-only database view for orphan attachment cleanup. */
+export function createCleanupDatabase(): CleanupDatabase {
+	return {
+		findConnectorIds(graph) {
+			const dbPath = pickDatabase(getyDatabasePath());
+			return findRoamConnectorIds(
+				graph,
+				dbPath,
+				(sql) => runSqliteWithRetry(dbPath, sql),
+			);
+		},
+		listAttachmentDocIds(connectorId, scope) {
+			const dbPath = pickDatabase(getyDatabasePath());
+			return listIndexedAttachmentDocIds(
+				connectorId,
+				scope,
+				dbPath,
+				(sql) => runSqliteWithRetry(dbPath, sql),
+			);
+		},
+	};
+}

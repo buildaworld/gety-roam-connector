@@ -45,7 +45,7 @@ export type NativeEngineOptions = {
 	 * Names the poll is still waiting for.
 	 *
 	 * The orphan sweep must not take the bytes out from under a retry that is
-	 * about to read them, and a file can sit in the queue for more than a day.
+	 * about to read them; reserved files are kept regardless of age.
 	 */
 	reserved?: ReadonlySet<string>;
 	/** Injected in tests so the engine never has to spawn a process. */
@@ -131,9 +131,21 @@ export function createNativeEngine(
 	}
 
 	function sweep(): Promise<number> {
-		sweepPromise ??= sweepStaging(stagingDir, Date.now(), options.reserved)
-			.catch(() => 0);
+		sweepPromise ??= sweepStaging(
+			stagingDir,
+			Date.now(),
+			options.reserved,
+			stagingSweepMaxAgeMs(options.waitMs),
+		).catch(() => 0);
 		return sweepPromise;
+	}
+
+	/** Sweep abandoned copies and make the folder source forget their ghost rows. */
+	async function sweepAndPoll(): Promise<void> {
+		const removed = await sweep();
+		if (removed === 0) return;
+		const source = await ensureSource();
+		await requestPoll(source);
 	}
 
 	async function doEnsureSource(): Promise<string> {
@@ -299,7 +311,7 @@ export function createNativeEngine(
 		const path = `${stagingDir}/${name}`;
 		await Deno.mkdir(stagingDir, { recursive: true });
 		// Once per engine lifetime, before the directory grows further.
-		await sweep();
+		await sweepAndPoll();
 
 		// A finished file has served its purpose, and a failed one must not be
 		// left behind: a broken engine would otherwise fill the disk with
@@ -345,7 +357,7 @@ export function createNativeEngine(
 	async function extractStaged(name: string): Promise<NativeExtraction | null> {
 		// A retry that reuses a copy never calls `extract`, so this is the only
 		// place the orphan sweep can run while downloads have stopped.
-		await sweep();
+		await sweepAndPoll();
 		const path = `${stagingDir}/${name}`;
 		const present = await Deno.stat(path).then(() => true).catch(() => false);
 		if (!present) return null;
@@ -417,27 +429,85 @@ export function expandHome(path: string): string {
 	return `${home}${path.slice(1)}`;
 }
 
-/** A staging file older than this was abandoned, not queued. */
-export const STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/** Extra grace after the engine wait before an unreferenced copy is abandoned. */
+export const STAGING_SWEEP_GRACE_MS = 60 * 1000;
+
+/** `native_wait_seconds + 60`: abort threshold for unreferenced staged copies. */
+export function stagingSweepMaxAgeMs(waitMs: number): number {
+	return Math.max(0, waitMs) + STAGING_SWEEP_GRACE_MS;
+}
+
+/** Default standalone sweep threshold (10s wait + 60s grace). */
+export const STAGING_MAX_AGE_MS = stagingSweepMaxAgeMs(10_000);
+
+export type SweepExistingStagingOptions = {
+	stagingDir: string;
+	/** `native_wait_seconds` converted to milliseconds. */
+	waitMs: number;
+	/** Names of staged copies still referenced by state records. */
+	reserved?: ReadonlySet<string>;
+	/** Injected in tests; production calls the Gety CLI. */
+	gety?: (args: string[]) => Promise<unknown>;
+};
+
+/**
+ * Sweep an already-existing staging directory at poll entry.
+ *
+ * Unlike `createNativeEngine`, this never creates the directory and never adds a
+ * folder source: users who keep attachments off must have zero side effects. A
+ * folder poll is sent only when files were actually removed, and only for a
+ * source that is already registered for this directory.
+ */
+export async function sweepExistingStaging(
+	options: SweepExistingStagingOptions,
+): Promise<number> {
+	const stagingDir = expandHome(options.stagingDir);
+	const info = await Deno.stat(stagingDir).catch((error) => {
+		if (error instanceof Deno.errors.NotFound) return null;
+		throw error;
+	});
+	if (info == null || !info.isDirectory) return 0;
+	const removed = await sweepStaging(
+		stagingDir,
+		Date.now(),
+		options.reserved,
+		stagingSweepMaxAgeMs(options.waitMs),
+	);
+	if (removed === 0) return 0;
+	const gety = options.gety ??
+		((args: string[]) => runGety(resolveCliPath(), args));
+	const list = folderSources(
+		await gety(['connector', 'list', '--kind', 'fs', '--json']),
+	);
+	const match = list.find((source) =>
+		source.root_path != null && samePath(source.root_path, stagingDir)
+	);
+	if (match != null) {
+		await gety(['connector', 'poll', match.id, '--json']).catch(() => null);
+	}
+	return removed;
+}
 
 /**
  * Delete staging files nobody is waiting for any more.
  *
- * A file is written before the engine is asked to read it, so a crash in
- * between leaves an orphan. The threshold is a day because a file that is still
- * in flight is minutes old at most.
+ * A file is written before the engine is asked to read it, so a crash or a
+ * cancelled poll can leave an orphan. Once the configured engine wait plus the
+ * 60s grace has passed, an unreserved copy is abandoned; reserved names are
+ * still waiting for a retry and are never swept.
  */
 export async function sweepStaging(
 	dir: string,
 	now = Date.now(),
 	keep?: string | ReadonlySet<string>,
+	maxAgeMs = STAGING_MAX_AGE_MS,
 ): Promise<number> {
 	let removed = 0;
 	try {
 		for await (const entry of Deno.readDir(dir)) {
 			if (!entry.isFile) continue;
-			// The copy a retry is about to read can be old too: a file stuck in
-			// the queue must not lose its bytes to the sweep that follows it.
+			// The copy a retry is about to read can be older than the sweep
+			// threshold; preserve every reserved name.
 			if (
 				typeof keep === 'string' ? entry.name === keep : keep?.has(entry.name)
 			) {
@@ -446,7 +516,7 @@ export async function sweepStaging(
 			const path = `${dir}/${entry.name}`;
 			const info = await Deno.stat(path).catch(() => null);
 			const mtime = info?.mtime?.getTime();
-			if (mtime == null || now - mtime < STAGING_MAX_AGE_MS) continue;
+			if (mtime == null || now - mtime < maxAgeMs) continue;
 			await Deno.remove(path).catch(() => {});
 			removed += 1;
 		}

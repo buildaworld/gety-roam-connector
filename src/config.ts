@@ -82,7 +82,7 @@ export function syncInputs(config: ConfigFields): SyncInputs {
 		include_daily_notes: config.include_daily_notes !== false,
 		enable_deletes: config.enable_deletes !== false,
 		rescan_interval_polls: resolveRescanInterval(config.rescan_interval_polls),
-		extract_attachments: config.extract_attachments !== false,
+		extract_attachments: config.extract_attachments === true,
 		ocr_mode: normalizeOcrMode(config.ocr_mode),
 		staging_path: trimmed(config.staging_path) ||
 			DEFAULT_STAGING_PATH,
@@ -98,15 +98,14 @@ export function syncInputs(config: ConfigFields): SyncInputs {
 }
 
 /**
- * The manifest's default is `images`, so an unset field must mean that too.
+ * The manifest's default is `off`, so an unset field must mean that too.
  *
- * Anything unrecognised — a value from a newer version, a typo — keeps extraction
- * on rather than silently indexing a graph's scans as empty documents. The engine
- * is local and free, so the accident this guards against is missing text, not a
- * bill.
+ * Anything unrecognised — a value from a newer version, a typo — falls back to
+ * `off` as well: the safe default is metadata-only pages, never a surprise
+ * download or cleanup of attachments.
  */
 export function normalizeOcrMode(value: unknown): OcrMode {
-	return value === 'off' || value === 'pdf' ? value : 'images';
+	return value === 'images' || value === 'pdf' ? value : 'off';
 }
 
 /** Where staged files land; a dot-directory the user never has to look at. */

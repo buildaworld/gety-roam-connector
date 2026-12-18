@@ -10,6 +10,12 @@
 import type { PollResult } from '@gety-ai/connector-sdk';
 import { del } from '@gety-ai/connector-sdk';
 import type { SyncInputs } from '../config.ts';
+import {
+	type CleanupDatabase,
+	createCleanupDatabase,
+	type IndexedAttachmentScope,
+	messageOf,
+} from '../native/db.ts';
 import type { RoamClient, RoamPage } from '../roam/types.ts';
 import type { AttachmentRecord, RoamState } from '../state.ts';
 import { refreshAttachmentDocs } from '../state.ts';
@@ -101,21 +107,42 @@ async function resolveKinds(
 	return { kinds: resolved, backfilled };
 }
 
+export type CleanupContext = {
+	/** Graph name used to locate this connector in Gety's database. */
+	graph?: string;
+	/** Injected in tests; production uses the read-only Gety database. */
+	database?: CleanupDatabase;
+};
+
+/** The default read-only database fallback is only useful with run access. */
+function canRunSqlite(): boolean {
+	try {
+		return Deno.permissions.querySync({
+			name: 'run',
+			command: '/usr/bin/sqlite3',
+		}).state === 'granted';
+	} catch {
+		// Runtimes without permission introspection still get the fallback.
+		return true;
+	}
+}
+
 /** One attachment-scope reconciliation pass for the current poll. */
 export async function* reconcileAttachments(
 	state: RoamState,
 	inputs: SyncInputs,
 	client?: RoamClient,
+	context: CleanupContext = {},
 ): AsyncGenerator<PollResult, void, unknown> {
 	if (!inputs.enable_deletes) return;
 	const deleteAll = !inputs.extract_attachments || inputs.ocr_mode === 'off';
 	if (!deleteAll && inputs.ocr_mode !== 'pdf') return;
 
 	let changedState = false;
-	const targetIds: string[] = [];
+	const targets = new Set<string>();
 
 	if (deleteAll) {
-		for (const id of state.attachment_docs) targetIds.push(id);
+		for (const id of state.attachment_docs) targets.add(id);
 	} else {
 		const { kinds, backfilled } = await resolveKinds(state, client);
 		if (backfilled) changedState = true;
@@ -123,7 +150,7 @@ export async function* reconcileAttachments(
 			// A doc id without a state record cannot be justified by `pdf`, so
 			// it is an orphan too.
 			const kind = kinds.get(id) ?? 'orphan';
-			if (kind === 'image' || kind === 'orphan') targetIds.push(id);
+			if (kind === 'image' || kind === 'orphan') targets.add(id);
 		}
 		// Drop legacy non-emitted image retry items; v0.3.0 byte-sniffed markers
 		// stay as a cheap skip cache so the same image is never downloaded twice.
@@ -137,6 +164,40 @@ export async function* reconcileAttachments(
 		}
 	}
 
+	// Gety commits document batches before it commits last_state, so a poll
+	// interrupted mid-stream can leave attachment docs the state never learned
+	// about. Reconcile against the connector's own read-only index table as well:
+	// only a unique (type=roam, graph) match is safe, and a failed lookup simply
+	// skips the fallback while the state-driven cleanup still runs.
+	const scope: IndexedAttachmentScope = deleteAll ? 'all' : 'image';
+	const graph = (context.graph ?? '').trim();
+	const database = context.database ??
+		(canRunSqlite() ? createCleanupDatabase() : null);
+	if (database != null && graph !== '') {
+		try {
+			const connectorIds = await database.findConnectorIds(graph);
+			if (connectorIds.length === 1) {
+				for (
+					const id of await database.listAttachmentDocIds(
+						connectorIds[0],
+						scope,
+					)
+				) targets.add(id);
+			} else if (connectorIds.length > 1) {
+				console.warn(
+					'roam: multiple Roam connectors match this graph; skipping DB cleanup fallback',
+				);
+			}
+		} catch (error) {
+			console.warn(
+				`roam: attachment DB cleanup fallback skipped: ${
+					messageOf(error).slice(0, 200)
+				}`,
+			);
+		}
+	}
+
+	const targetIds = [...targets];
 	for (let start = 0; start < targetIds.length; start += CLEANUP_CHUNK_SIZE) {
 		const chunk = targetIds.slice(start, start + CLEANUP_CHUNK_SIZE);
 		for (const id of chunk) delete state.attachments[id];

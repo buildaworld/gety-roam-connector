@@ -1310,6 +1310,27 @@ Deno.test('syncInputs applies defaults, trims and clamps', () => {
 	assertEquals(resolveRescanInterval(2.7), 2);
 });
 
+Deno.test('syncInputs defaults to metadata-only pages with attachments and OCR off', () => {
+	const inputs = syncInputs({ graph: 'g', api_token: 't' });
+	assertEquals(inputs.extract_attachments, false);
+	assertEquals(inputs.ocr_mode, 'off');
+	assertEquals(inputs.enable_deletes, true);
+	assertEquals(inputs.include_daily_notes, true);
+});
+
+Deno.test('manifest defaults to attachments off and requires Gety 0.8.0', async () => {
+	const manifest = JSON.parse(
+		await Deno.readTextFile(new URL('../manifest.json', import.meta.url)),
+	);
+	const fields = new Map<string, { id: string; default_value?: unknown }>(
+		manifest.config.fields.map((field: { id: string }) => [field.id, field]),
+	);
+	assertEquals(manifest.version, '0.3.2');
+	assertEquals(manifest.min_gety_app_version, '0.8.0');
+	assertEquals(fields.get('extract_attachments')?.default_value, false);
+	assertEquals(fields.get('ocr_mode')?.default_value, 'off');
+});
+
 Deno.test('concurrency is clamped so a backfill cannot overwhelm the provider', () => {
 	assertEquals(resolveAttachmentConcurrency(undefined), 12);
 	assertEquals(resolveAttachmentConcurrency(0), 12);

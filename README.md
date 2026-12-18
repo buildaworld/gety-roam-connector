@@ -13,7 +13,7 @@
 
 ## 快速安装
 
-要求 Gety 0.5.1 或更高版本。
+要求 Gety 0.8.0 或更高版本。
 
 ### 推荐：通过 Gety 界面安装
 
@@ -21,7 +21,10 @@
 
 - **图谱名称**：`roam://#/app/<your-graph-name>/…` 中的图谱名；
 - **图谱 API Token**：Roam 只读 Graph API Token（获取方法见下文）；
-- **附件解析范围（`ocr_mode`）**：推荐选择「仅文档（`pdf`）」，只解析 PDF/Office 附件，跳过图片下载与图片 OCR。
+- **索引 Roam 附件**：默认关闭，只索引页面与基础元数据；
+- **附件解析范围（`ocr_mode`）**：默认「关闭（`off`）」。
+
+如需额外提取 PDF/Office 附件文字，请在表单中打开「索引 Roam 附件」并把「附件解析范围」选为「仅文档（`pdf`）」——只解析文档附件，跳过图片下载与图片 OCR。
 
 保存后连接器会自动启动首轮全量同步。安装或保存时若提示「此连接器不在沙箱中运行」，属正常预期，详见「关于 Full access 权限说明」。
 
@@ -33,8 +36,13 @@
 gety connector install --github buildaworld/gety-roam-connector \
   --set 'graph="<your-graph-name>"' \
   --secret api_token \
-  --set 'ocr_mode="pdf"' \
   --yes
+```
+
+默认只同步页面与元数据（不索引附件）。如需开启 PDF/Office 附件解析，追加：
+
+```bash
+--set 'extract_attachments=true' --set 'ocr_mode="pdf"'
 ```
 
 只传仓库名而不填必填项会报 `config field graph is required`；也可以安装后在 Gety 的连接器设置界面补填或修改配置。
@@ -45,7 +53,7 @@ gety connector install --github buildaworld/gety-roam-connector \
 
 ## 关于 Full access 权限说明
 
-安装时 Gety 可能提示「此连接器不在沙箱中运行，可以访问你能访问的一切」。这是预期行为：连接器解析 PDF/Office 附件时，需要调用本机 `sqlite3` 与 `gety` CLI 复用 Gety 本地解析引擎，并读写本地暂存目录、读取 Gety 本地数据库。按 Gety 的权限模型，调用外部子进程属于 Full access，无法放入受限沙箱；本仓库源码公开、已脱敏，可在审阅后放心安装。
+安装时 Gety 可能提示「此连接器不在沙箱中运行，可以访问你能访问的一切」。这是预期行为：开启附件解析后，连接器需要调用本机 `sqlite3` 与 `gety` CLI 复用 Gety 本地解析引擎，并读写本地暂存目录、读取 Gety 本地数据库。按 Gety 的权限模型，调用外部子进程属于 Full access，无法放入受限沙箱；本仓库源码公开、已脱敏，可在审阅后放心安装。
 
 ## 配置项
 
@@ -59,8 +67,8 @@ gety connector install --github buildaworld/gety-roam-connector \
 | `page_mode` | `full` | 同步模式：`full` 全量重扫 / `new_pages` 优先新页面 |
 | `rescan_interval_polls` | `24` | `new_pages` 模式每 N 轮做一次全量重扫 |
 | `enable_deletes` | `true` | 允许页面删除与附件策略清理；关闭后只增不删 |
-| `extract_attachments` | `true` | 是否为附件创建独立文档 |
-| `ocr_mode` | `images` | 附件解析范围，见下表 |
+| `extract_attachments` | `false` | 是否为附件创建独立文档（默认关闭） |
+| `ocr_mode` | `off` | 附件解析范围，见下表（需同时开启 `extract_attachments`） |
 | `staging_path` | `~/.gety-roam-staging` | 本地解析引擎暂存目录 |
 | `max_staging_files` | `10` | 暂存文件数上限 |
 | `max_file_size_mb` | `50` | 单附件大小上限 |
@@ -74,7 +82,7 @@ gety connector install --github buildaworld/gety-roam-connector \
 | --- | --- |
 | `images` | 解析全部附件（图片与文档） |
 | `pdf` | 仅解析文档附件（PDF、Office 等），跳过图片，并自动清理已索引的图片附件文档 |
-| `off` | 仅保留 Roam 页面与元数据，并自动清理全部已索引附件文档 |
+| `off` | 默认。仅保留 Roam 页面与元数据，并自动清理全部已索引附件文档 |
 
 自动清理受 `enable_deletes` 控制；从 `pdf` 切回 `images` 后，符合策略的附件会在后续轮询中重新解析。
 

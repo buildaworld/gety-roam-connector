@@ -18,11 +18,14 @@ import {
 	expandHome,
 	STAGING_MAX_AGE_MS,
 	stagingNameFor,
+	stagingSweepMaxAgeMs,
 	sweepStaging,
 } from './engine.ts';
 import {
+	findRoamConnectorIds,
 	isMissingTableError,
 	isSqliteBusyError,
+	listIndexedAttachmentDocIds,
 	parseNativeRows,
 	pickDatabase,
 	quoteSql,
@@ -706,5 +709,123 @@ Deno.test('schema drift fails the extraction loudly and leaves no staged file', 
 			SchemaDriftError,
 		);
 		assertEquals(await namesIn(dir), []);
+	});
+});
+
+Deno.test('read-only cleanup helpers find the unique graph and filter image orphans', async () => {
+	const queries: string[] = [];
+	const ids = await findRoamConnectorIds(
+		'g',
+		'/tmp/unused.db',
+		(sql) => {
+			queries.push(sql);
+			return Promise.resolve([
+				{ id: 'roam_b', config: JSON.stringify({ graph: 'other' }) },
+				{
+					id: 'roam_a',
+					config: JSON.stringify({ graph: 'g', api_token: 'x' }),
+				},
+				{ id: 'roam_a', config: { graph: 'g' } },
+				{ id: 'roam_c', config: '{bad json' },
+			]);
+		},
+	);
+	assertEquals(ids, ['roam_a']);
+	assertEquals(queries.length, 1);
+	assertEquals(queries[0].includes("type = 'roam'"), true);
+
+	const rows = [
+		{ id: 'doc1', metadata: JSON.stringify({ attachment_kind: 'image' }) },
+		{ id: 'doc2', metadata: JSON.stringify({ attachment_kind: 'pdf' }) },
+		{ id: 'doc3', metadata: 'bad json' },
+		{ id: 'doc4', metadata: { attachment_kind: 'image' } },
+	];
+	const all = await listIndexedAttachmentDocIds(
+		'roam_a',
+		'all',
+		'/tmp/unused.db',
+		(sql) => {
+			queries.push(sql);
+			return Promise.resolve(rows);
+		},
+	);
+	assertEquals(all, ['doc1', 'doc2', 'doc3', 'doc4']);
+	const images = await listIndexedAttachmentDocIds(
+		'roam_a',
+		'image',
+		'/tmp/unused.db',
+		(sql) => {
+			queries.push(sql);
+			return Promise.resolve(rows);
+		},
+	);
+	assertEquals(images, ['doc1', 'doc4']);
+	assertEquals(
+		queries[queries.length - 1].includes(
+			"doc_type = 'roam:attachment'",
+		),
+		true,
+	);
+	// A not-yet-created index table simply has no attachment documents.
+	const missing = await listIndexedAttachmentDocIds(
+		'roam_a',
+		'all',
+		'/tmp/unused.db',
+		() => Promise.reject(new Error('no such table: index_idx_roam_a')),
+	);
+	assertEquals(missing, []);
+	await assertRejects(
+		() =>
+			listIndexedAttachmentDocIds(
+				'roam_a;drop',
+				'all',
+				'/tmp/unused.db',
+				() => Promise.resolve([]),
+			),
+		Error,
+	);
+});
+
+Deno.test('staging sweep uses wait time plus 60s and polls the source after removal', async () => {
+	assertEquals(stagingSweepMaxAgeMs(5_000), 65_000);
+	assertEquals(stagingSweepMaxAgeMs(10_000), 70_000);
+	await withStagingDir(async (dir) => {
+		const waitMs = 5_000;
+		const stale = `${dir}/stale-image.jpg`;
+		const fresh = `${dir}/fresh-image.jpg`;
+		await Deno.writeTextFile(stale, 'stale');
+		await Deno.writeTextFile(fresh, 'fresh');
+		const now = Date.now();
+		await Deno.utime(
+			stale,
+			new Date(now - stagingSweepMaxAgeMs(waitMs) - 5_000),
+			new Date(now - stagingSweepMaxAgeMs(waitMs) - 5_000),
+		);
+		await Deno.utime(
+			fresh,
+			new Date(now - 30_000),
+			new Date(now - 30_000),
+		);
+		const calls: string[][] = [];
+		const engine = createNativeEngine({
+			stagingDir: dir,
+			waitMs,
+			signal: new AbortController().signal,
+			pollDebounceMs: 0,
+			gety: fakeGety(calls, [{ id: 'folder_test', root_path: dir }]),
+			readRows: (_sourceId, names) =>
+				Promise.resolve(rowFor(names[0], 'Invoice 42')),
+			sleep: () => Promise.resolve(),
+		});
+		const result = await engine.extract({
+			name: 'scan.pdf',
+			bytes: new Uint8Array([1, 2, 3]),
+		});
+		assertEquals(result.status, 'completed');
+		assertEquals(await exists(stale), false);
+		assertEquals(await exists(fresh), true);
+		// Sweep poll for the removed ghost row, extraction poll, cleanup poll.
+		assertEquals(calls.filter((call) => call[1] === 'poll').length, 3);
+		assertEquals(await namesIn(dir), ['fresh-image.jpg']);
 	});
 });

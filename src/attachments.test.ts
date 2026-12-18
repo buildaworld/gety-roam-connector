@@ -518,7 +518,8 @@ Deno.test('disabling attachments retires existing documents via official deletes
 		api_token: 't',
 		extract_attachments: false,
 	});
-	const frames: unknown[] = [];
+	const orphanId = 'db-orphan-disabled-1';
+	const frames: { updates: { kind: string; id?: string }[] }[] = [];
 	for await (
 		const frame of pollAttachments(state, inputs, [], {
 			graph: 'g',
@@ -526,10 +527,21 @@ Deno.test('disabling attachments retires existing documents via official deletes
 			pageTitles: new Map(),
 			pageUpdatedAt: new Map(),
 			openTarget: 'desktop',
+			cleanupDatabase: {
+				findConnectorIds: () => Promise.resolve(['roam_test']),
+				listAttachmentDocIds: (_id: string, scope: string) => {
+					assertEquals(scope, 'all');
+					return Promise.resolve([orphanId]);
+				},
+			},
 		}, false)
-	) frames.push(frame);
+	) frames.push(frame as never);
 
 	assertEquals(frames.length, 1);
+	const deleted = frames.flatMap((frame) =>
+		frame.updates.filter((u) => u.kind === 'delete').map((u) => u.id)
+	);
+	assertEquals(new Set(deleted), new Set([id, orphanId]));
 	assertEquals(state.attachment_docs, []);
 	assertEquals(state.attachments[id], undefined);
 });
@@ -649,15 +661,15 @@ Deno.test('extraction follows ocr_mode and nothing else', () => {
 	assertEquals(documents.images, false);
 });
 
-Deno.test('normalizeOcrMode defaults to images, not off', () => {
+Deno.test('normalizeOcrMode defaults to off and accepts only known modes', () => {
 	assertEquals(normalizeOcrMode('images'), 'images');
 	assertEquals(normalizeOcrMode('pdf'), 'pdf');
 	assertEquals(normalizeOcrMode('off'), 'off');
-	// The manifest's default is `images`; an unset or unrecognised value must
-	// not silently turn a graph's scans into empty documents.
-	assertEquals(normalizeOcrMode('IMAGES'), 'images');
-	assertEquals(normalizeOcrMode(undefined), 'images');
-	assertEquals(normalizeOcrMode(3), 'images');
+	// The manifest defaults to off, so an unset or unrecognised value must stay
+	// metadata-only rather than start attachment downloads.
+	assertEquals(normalizeOcrMode('IMAGES'), 'off');
+	assertEquals(normalizeOcrMode(undefined), 'off');
+	assertEquals(normalizeOcrMode(3), 'off');
 });
 
 /* -------------------------------------------------------------------------- */
@@ -948,7 +960,12 @@ Deno.test('a file on an unchanged page is not probed', async () => {
 		linkVersion: LINK_VERSION,
 	};
 
-	const inputs = syncInputs({ graph: 'g', api_token: 't' });
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'images',
+	});
 	const context = {
 		graph: 'g',
 		signal: new AbortController().signal,
@@ -1111,6 +1128,8 @@ Deno.test('a file waiting in staging is asked about, not downloaded again', asyn
 	const inputs = syncInputs({
 		graph: 'g',
 		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'images',
 		native_wait_seconds: 1,
 	});
 	let gets = 0;
@@ -1167,7 +1186,12 @@ Deno.test('a staged copy that vanished is downloaded again', async () => {
 	});
 	const page = pageOf('p1', 'Page', [`![](${url})`]);
 	const refs = refsOf(page);
-	const inputs = syncInputs({ graph: 'g', api_token: 't' });
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'images',
+	});
 	let gets = 0;
 
 	await withFetch(() => {
@@ -1219,7 +1243,12 @@ Deno.test('ocr_mode pdf skips image attachments with zero network requests', asy
 			deferred: true,
 		},
 	});
-	const inputs = syncInputs({ graph: 'g', api_token: 't', ocr_mode: 'pdf' });
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'pdf',
+	});
 	let requests = 0;
 	let extracted = 0;
 
@@ -1270,7 +1299,12 @@ Deno.test('ocr_mode pdf still downloads and extracts PDF attachments', async () 
 	const pdfUrl = `${FIREBASE_PDF}&pdf-mode-ok`;
 	const page = pageOf('p1', 'Page', [`{{[[pdf]]: ${pdfUrl}}}`]);
 	const state = createInitialState();
-	const inputs = syncInputs({ graph: 'g', api_token: 't', ocr_mode: 'pdf' });
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'pdf',
+	});
 	const pdfBytes = new TextEncoder().encode('%PDF-1.4\npdf body\n');
 	const fetched: string[] = [];
 	const extracted: { name: string; size: number }[] = [];
@@ -1358,7 +1392,12 @@ Deno.test('pdf cleanup deletes image docs in resumable 200-id frames', async () 
 		};
 		state.attachment_docs.push(id);
 	}
-	const inputs = syncInputs({ graph: 'g', api_token: 't', ocr_mode: 'pdf' });
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'pdf',
+	});
 	const frames: {
 		updates: { kind: string; id?: string }[];
 		state?: RoamState;
@@ -1440,7 +1479,12 @@ Deno.test('pdf cleanup keeps PDFs and resolves suffix-less kinds from page synta
 			);
 		},
 	};
-	const inputs = syncInputs({ graph: 'g', api_token: 't', ocr_mode: 'pdf' });
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'pdf',
+	});
 	const deleted: string[] = [];
 	for await (
 		const frame of pollAttachments(state, inputs, [], {
@@ -1485,12 +1529,18 @@ Deno.test('off mode deletes all attachment docs and respects enable_deletes', as
 		};
 		state.attachment_docs.push(id);
 	}
-	const off = syncInputs({ graph: 'g', api_token: 't', ocr_mode: 'off' });
+	const off = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'off',
+	});
 	// enable_deletes=false leaves everything alone.
 	const blockedState = structuredClone(state);
 	const quiet = syncInputs({
 		graph: 'g',
 		api_token: 't',
+		extract_attachments: true,
 		ocr_mode: 'off',
 		enable_deletes: false,
 	});
@@ -1535,7 +1585,12 @@ Deno.test('pdf + suffix-less image is sniffed once and never downloaded again', 
 	const refs = refsOf(page);
 	assertEquals(refs[0].kind, 'file');
 	const state = createInitialState();
-	const inputs = syncInputs({ graph: 'g', api_token: 't', ocr_mode: 'pdf' });
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'pdf',
+	});
 	let gets = 0;
 	let engineCalls = 0;
 
@@ -1675,7 +1730,12 @@ Deno.test('pdf cleanup reads legacy suffix-less pages in bounded listPages batch
 			);
 		},
 	};
-	const inputs = syncInputs({ graph: 'g', api_token: 't', ocr_mode: 'pdf' });
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'pdf',
+	});
 	let deleted = 0;
 	for await (
 		const frame of pollAttachments(state, inputs, [], {
@@ -1773,5 +1833,350 @@ Deno.test('staged suffix-less image is blocked from its staging extension', asyn
 		assertEquals(result.deferred, true);
 		assertEquals(result.kind, 'image');
 		assertEquals(result.blockedByOcrMode, true);
+	}
+});
+
+Deno.test('pdf cleanup merges read-only DB image orphans with state docs', async () => {
+	const stateId = attachmentDocId('p1', FIREBASE);
+	const state = stateWith({
+		[stateId]: {
+			pageUid: 'p1',
+			url: FIREBASE,
+			docId: stateId,
+			fingerprint: 'f',
+			kind: 'image',
+			emitted: true,
+		},
+	}, [stateId]);
+	const orphanId = 'db-orphan-image-1';
+	const calls: { graph?: string; connectorId?: string; scope?: string }[] = [];
+	const db = {
+		findConnectorIds: (graph: string) => {
+			calls.push({ graph });
+			return Promise.resolve(['roam_test']);
+		},
+		listAttachmentDocIds: (connectorId: string, scope: string) => {
+			calls.push({ connectorId, scope });
+			return Promise.resolve([orphanId]);
+		},
+	};
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'pdf',
+	});
+	const deleted: string[] = [];
+	for await (
+		const frame of pollAttachments(state, inputs, [], {
+			graph: 'g',
+			signal: new AbortController().signal,
+			pageTitles: new Map(),
+			pageUpdatedAt: new Map(),
+			openTarget: 'desktop',
+			native: dummyNative(),
+			cleanupDatabase: db,
+		}, false)
+	) {
+		for (const update of frame.updates) {
+			if (update.kind === 'delete') deleted.push(update.id);
+		}
+	}
+	assertEquals(new Set(deleted), new Set([stateId, orphanId]));
+	assertEquals(calls, [
+		{ graph: 'g' },
+		{ connectorId: 'roam_test', scope: 'image' },
+	]);
+	assertEquals(state.attachment_docs, []);
+	assertEquals(state.attachments[stateId], undefined);
+});
+
+Deno.test('cleanup skips DB fallback when multiple Roam connectors match the graph', async () => {
+	const stateId = attachmentDocId('p1', FIREBASE);
+	const state = stateWith({
+		[stateId]: {
+			pageUid: 'p1',
+			url: FIREBASE,
+			docId: stateId,
+			fingerprint: 'f',
+			kind: 'image',
+			emitted: true,
+		},
+	}, [stateId]);
+	let listed = 0;
+	const db = {
+		findConnectorIds: () => Promise.resolve(['roam_a', 'roam_b']),
+		listAttachmentDocIds: () => {
+			listed += 1;
+			return Promise.resolve(['orphan-image-2']);
+		},
+	};
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'pdf',
+	});
+	const deleted: string[] = [];
+	for await (
+		const frame of pollAttachments(state, inputs, [], {
+			graph: 'g',
+			signal: new AbortController().signal,
+			pageTitles: new Map(),
+			pageUpdatedAt: new Map(),
+			openTarget: 'desktop',
+			native: dummyNative(),
+			cleanupDatabase: db,
+		}, false)
+	) {
+		for (const update of frame.updates) {
+			if (update.kind === 'delete') deleted.push(update.id);
+		}
+	}
+	assertEquals(listed, 0);
+	assertEquals(deleted, [stateId]);
+});
+
+Deno.test('off cleanup DB fallback deletes all orphans and respects enable_deletes', async () => {
+	let finds = 0;
+	let scopeSeen = '';
+	const db = {
+		findConnectorIds: () => {
+			finds += 1;
+			return Promise.resolve(['roam_test']);
+		},
+		listAttachmentDocIds: (connectorId: string, scope: string) => {
+			scopeSeen = `${connectorId}:${scope}`;
+			return Promise.resolve(['orphan-pdf-1']);
+		},
+	};
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'off',
+	});
+	const state = createInitialState();
+	const deleted: string[] = [];
+	for await (
+		const frame of pollAttachments(state, inputs, [], {
+			graph: 'g',
+			signal: new AbortController().signal,
+			pageTitles: new Map(),
+			pageUpdatedAt: new Map(),
+			openTarget: 'desktop',
+			native: dummyNative(),
+			cleanupDatabase: db,
+		}, false)
+	) {
+		for (const update of frame.updates) {
+			if (update.kind === 'delete') deleted.push(update.id);
+		}
+	}
+	assertEquals(deleted, ['orphan-pdf-1']);
+	assertEquals(scopeSeen, 'roam_test:all');
+
+	const quiet = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'off',
+		enable_deletes: false,
+	});
+	let quietFrames = 0;
+	for await (
+		const frame of pollAttachments(createInitialState(), quiet, [], {
+			graph: 'g',
+			signal: new AbortController().signal,
+			pageTitles: new Map(),
+			pageUpdatedAt: new Map(),
+			openTarget: 'desktop',
+			native: dummyNative(),
+			cleanupDatabase: db,
+		}, false)
+	) {
+		if (frame.updates.length > 0) quietFrames += 1;
+	}
+	assertEquals(quietFrames, 0);
+	assertEquals(finds, 1);
+});
+
+Deno.test('DB cleanup fallback failure is non-fatal and state cleanup still runs', async () => {
+	const stateId = attachmentDocId('p1', FIREBASE);
+	const state = stateWith({
+		[stateId]: {
+			pageUid: 'p1',
+			url: FIREBASE,
+			docId: stateId,
+			fingerprint: 'f',
+			kind: 'image',
+			emitted: true,
+		},
+	}, [stateId]);
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'pdf',
+	});
+	const deleted: string[] = [];
+	for await (
+		const frame of pollAttachments(state, inputs, [], {
+			graph: 'g',
+			signal: new AbortController().signal,
+			pageTitles: new Map(),
+			pageUpdatedAt: new Map(),
+			openTarget: 'desktop',
+			native: dummyNative(),
+			cleanupDatabase: {
+				findConnectorIds: () => Promise.reject(new Error('db unavailable')),
+				listAttachmentDocIds: () => Promise.resolve([]),
+			},
+		}, false)
+	) {
+		for (const update of frame.updates) {
+			if (update.kind === 'delete') deleted.push(update.id);
+		}
+	}
+	assertEquals(deleted, [stateId]);
+	assertEquals(state.attachment_docs, []);
+});
+
+async function pathExists(path: string): Promise<boolean> {
+	return await Deno.stat(path).then(() => true, () => false);
+}
+
+Deno.test('poll entry sweeps stale staging even when attachments are disabled', async () => {
+	const dir = await Deno.makeTempDir({ prefix: 'roam-staging-' });
+	try {
+		const stale = `${dir}/old-image.jpg`;
+		const fresh = `${dir}/fresh-image.jpg`;
+		await Deno.writeTextFile(stale, 'old');
+		await Deno.writeTextFile(fresh, 'fresh');
+		const oldTime = new Date(Date.now() - 120_000);
+		await Deno.utime(stale, oldTime, oldTime);
+		const calls: string[][] = [];
+		const fakeGety = (args: string[]) => {
+			calls.push(args);
+			if (args[0] === 'connector' && args[1] === 'list') {
+				return Promise.resolve([{ id: 'folder_3', root_path: dir }]);
+			}
+			return Promise.resolve(null);
+		};
+		const inputs = syncInputs({
+			graph: 'g',
+			api_token: 't',
+			staging_path: dir,
+			extract_attachments: false,
+		});
+		for await (
+			const frame of pollAttachments(createInitialState(), inputs, [], {
+				graph: 'g',
+				signal: new AbortController().signal,
+				pageTitles: new Map(),
+				pageUpdatedAt: new Map(),
+				openTarget: 'desktop',
+				stagingSweep: { gety: fakeGety },
+			}, false)
+		) void frame;
+		assertEquals(await pathExists(stale), false);
+		assertEquals(await pathExists(fresh), true);
+		assertEquals(
+			calls.some((call) =>
+				call[0] === 'connector' && call[1] === 'poll' &&
+				call[2] === 'folder_3'
+			),
+			true,
+		);
+		assertEquals(calls.some((call) => call[1] === 'add'), false);
+	} finally {
+		await Deno.remove(dir, { recursive: true }).catch(() => {});
+	}
+});
+
+Deno.test('poll entry sweeps stale staging with a zero attachment batch', async () => {
+	const dir = await Deno.makeTempDir({ prefix: 'roam-staging-batch0-' });
+	try {
+		const stale = `${dir}/old-image.png`;
+		await Deno.writeTextFile(stale, 'old');
+		const oldTime = new Date(Date.now() - 120_000);
+		await Deno.utime(stale, oldTime, oldTime);
+		const calls: string[][] = [];
+		const fakeGety = (args: string[]) => {
+			calls.push(args);
+			if (args[0] === 'connector' && args[1] === 'list') {
+				return Promise.resolve([{ id: 'folder_9', root_path: dir }]);
+			}
+			return Promise.resolve(null);
+		};
+		const inputs = syncInputs({
+			graph: 'g',
+			api_token: 't',
+			staging_path: dir,
+			extract_attachments: true,
+			ocr_mode: 'pdf',
+		});
+		let frames = 0;
+		for await (
+			const frame of pollAttachments(createInitialState(), inputs, [], {
+				graph: 'g',
+				signal: new AbortController().signal,
+				pageTitles: new Map(),
+				pageUpdatedAt: new Map(),
+				openTarget: 'desktop',
+				native: dummyNative(),
+				stagingSweep: { gety: fakeGety },
+			}, false)
+		) {
+			void frame;
+			frames += 1;
+		}
+		assertEquals(frames, 0);
+		assertEquals(await pathExists(stale), false);
+		assertEquals(
+			calls.some((call) =>
+				call[0] === 'connector' && call[1] === 'poll' &&
+				call[2] === 'folder_9'
+			),
+			true,
+		);
+	} finally {
+		await Deno.remove(dir, { recursive: true }).catch(() => {});
+	}
+});
+
+Deno.test('poll entry staging sweep never creates a missing directory or calls gety', async () => {
+	const base = await Deno.makeTempDir({ prefix: 'roam-staging-missing-' });
+	const missing = `${base}/not-created`;
+	try {
+		const calls: string[][] = [];
+		const inputs = syncInputs({
+			graph: 'g',
+			api_token: 't',
+			staging_path: missing,
+			extract_attachments: false,
+		});
+		for await (
+			const frame of pollAttachments(createInitialState(), inputs, [], {
+				graph: 'g',
+				signal: new AbortController().signal,
+				pageTitles: new Map(),
+				pageUpdatedAt: new Map(),
+				openTarget: 'desktop',
+				stagingSweep: {
+					gety: (args: string[]) => {
+						calls.push(args);
+						return Promise.resolve([]);
+					},
+				},
+			}, false)
+		) void frame;
+		assertEquals(calls, []);
+		assertEquals(
+			await Deno.stat(missing).then(() => true, () => false),
+			false,
+		);
+	} finally {
+		await Deno.remove(base, { recursive: true }).catch(() => {});
 	}
 });

@@ -20,7 +20,12 @@ import type { OpenTarget } from '../roam/links.ts';
 import { buildAttachmentDoc } from '../docs.ts';
 import type { RoamClient } from '../roam/types.ts';
 import { refreshAttachmentDocs, type RoamState } from '../state.ts';
-import { createNativeEngine, type NativeEngine } from '../native/engine.ts';
+import type { CleanupDatabase } from '../native/db.ts';
+import {
+	createNativeEngine,
+	type NativeEngine,
+	sweepExistingStaging,
+} from '../native/engine.ts';
 import {
 	type EngineSettings,
 	extractAttachment,
@@ -93,6 +98,10 @@ export type AttachmentContext = {
 	native?: NativeEngine;
 	/** Roam client for resolving legacy suffix-less attachment kinds. */
 	client?: RoamClient;
+	/** Injected in tests; production uses the read-only Gety database. */
+	cleanupDatabase?: CleanupDatabase;
+	/** Injected in tests; production runs the poll-entry staging sweep via CLI. */
+	stagingSweep?: { gety: (args: string[]) => Promise<unknown> };
 };
 
 /**
@@ -186,6 +195,42 @@ export function dueRetryRefs(state: RoamState): AttachmentRef[] {
 	return refs;
 }
 
+function canRunStagingCli(): boolean {
+	try {
+		return Deno.permissions.querySync({ name: 'run' }).state === 'granted';
+	} catch {
+		// Runtimes without permission introspection still get the host CLI path.
+		return true;
+	}
+}
+
+/**
+ * Lightweight cleanup for a staging directory left behind by an interrupted
+ * poll. Runs even when there is nothing to extract (attachments off/off mode or
+ * a batch of zero), but never creates a directory or registers a folder source.
+ */
+async function sweepStagingAtEntry(
+	state: RoamState,
+	inputs: SyncInputs,
+	context: AttachmentContext,
+): Promise<void> {
+	const injected = context.stagingSweep;
+	if (injected == null && !canRunStagingCli()) return;
+	try {
+		await sweepExistingStaging({
+			stagingDir: inputs.staging_path,
+			waitMs: inputs.native_wait_seconds * 1000,
+			reserved: reservedStagedNames(state),
+			gety: injected?.gety,
+		});
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		console.warn(
+			`roam: staging cleanup skipped: ${message.slice(0, 200)}`,
+		);
+	}
+}
+
 export async function* pollAttachments(
 	state: RoamState,
 	inputs: SyncInputs,
@@ -197,7 +242,13 @@ export async function* pollAttachments(
 	// Strategy convergence happens before anything else: narrowing ocr_mode or
 	// turning attachments off retires the documents that are no longer in scope
 	// via the official delete event, in resumable chunks.
-	yield* reconcileAttachments(state, inputs, context.client);
+	yield* reconcileAttachments(state, inputs, context.client, {
+		graph: context.graph,
+		database: context.cleanupDatabase,
+	});
+	// Stale copies from an interrupted poll must also be cleaned when this poll
+	// has no extraction work at all (attachments disabled, off mode, or batch 0).
+	await sweepStagingAtEntry(state, inputs, context);
 	if (!inputs.extract_attachments) {
 		return;
 	}

@@ -1,14 +1,14 @@
 {
 	"id": "roam",
 	"name": "Roam Research",
-	"version": "0.3.1",
-	"min_gety_app_version": "0.5.1",
+	"version": "0.3.2",
+	"min_gety_app_version": "0.8.0",
 	"capabilities": [
 		"data-source"
 	],
 	"entry": "dist/main.js",
 	"icon": "icon.svg",
-	"description": "把 Roam Research 的页面和每日笔记索引成可搜索的 Gety 文档，一页一文档；支持图片 OCR 策略收敛自动清理。",
+	"description": "把 Roam Research 的页面和每日笔记索引成可搜索的 Gety 文档，一页一文档；默认仅索引页面与元数据，可按需解析 PDF/Office 附件并自动收敛清理。",
 	"author": {
 		"name": "buildaworld"
 	},
@@ -109,16 +109,16 @@
 				"title": "索引 Roam 附件",
 				"type": "checkbox",
 				"required": false,
-				"default_value": true,
-				"description": "下载 Roam 托管的文件（图片、PDF、Office 文档）并索引其文字。指向其他服务的链接只作为元数据记录。"
+				"default_value": false,
+				"description": "是否下载 Roam 托管的文件并索引其文字。默认关闭；开启后按「附件解析范围」处理。指向其他服务的链接只作为元数据记录。"
 			},
 			{
 				"id": "ocr_mode",
 				"title": "附件解析范围",
 				"type": "dropdown",
 				"required": false,
-				"default_value": "images",
-				"description": "文件由 Gety 内置引擎读取。「关闭」只按元数据索引并自动清理已索引附件；「图片 + 文档」（默认）全部解析；「仅文档」跳过图片并自动清理历史图片附件文档。",
+				"default_value": "off",
+				"description": "文件由 Gety 内置引擎读取。「关闭」（默认）只按元数据索引并自动清理已索引附件；「图片 + 文档」全部解析；「仅文档」跳过图片并自动清理已索引图片附件文档。",
 				"options": [
 					{
 						"value": "images",

@@ -13,7 +13,7 @@ function syncInputs(config) {
     include_daily_notes: config.include_daily_notes !== false,
     enable_deletes: config.enable_deletes !== false,
     rescan_interval_polls: resolveRescanInterval(config.rescan_interval_polls),
-    extract_attachments: config.extract_attachments !== false,
+    extract_attachments: config.extract_attachments === true,
     ocr_mode: normalizeOcrMode(config.ocr_mode),
     staging_path: trimmed(config.staging_path) || DEFAULT_STAGING_PATH,
     max_staging_files: resolveMaxStagingFiles(config.max_staging_files),
@@ -27,7 +27,7 @@ function syncInputs(config) {
   };
 }
 function normalizeOcrMode(value) {
-  return value === "off" || value === "pdf" ? value : "images";
+  return value === "images" || value === "pdf" ? value : "off";
 }
 var DEFAULT_STAGING_PATH = "~/.gety-roam-staging";
 var DEFAULT_NATIVE_WAIT_SECONDS = 10;
@@ -1621,6 +1621,84 @@ async function readNativeRows(sourceId, names, dbPath, run = (sql) => runSqliteW
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+function asRecord(value) {
+  return value != null && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+function parseJsonRecord(value) {
+  if (typeof value === "string") {
+    try {
+      return asRecord(JSON.parse(value));
+    } catch {
+      return null;
+    }
+  }
+  return asRecord(value);
+}
+async function findRoamConnectorIds(graph, _dbPath, run = (sql) => runSqliteWithRetry(_dbPath, sql)) {
+  if (graph === "") return [];
+  const rows = await run(
+    "SELECT id, config FROM connectors WHERE type = 'roam'"
+  );
+  if (!Array.isArray(rows)) return [];
+  const ids = /* @__PURE__ */ new Set();
+  for (const item of rows) {
+    const row = asRecord(item);
+    if (row == null || typeof row.id !== "string" || row.id === "") continue;
+    const config = parseJsonRecord(row.config);
+    if (config?.graph !== graph) continue;
+    ids.add(row.id);
+  }
+  return [...ids].sort();
+}
+async function listIndexedAttachmentDocIds(connectorId, scope, _dbPath, run = (sql) => runSqliteWithRetry(_dbPath, sql)) {
+  if (!/^[A-Za-z0-9_]+$/.test(connectorId)) {
+    throw new Error(`Unsafe connector id: ${connectorId}`);
+  }
+  const table = `index_idx_${connectorId}`;
+  let rows;
+  try {
+    rows = await run(
+      `SELECT id, metadata FROM "${table}" WHERE doc_type = 'roam:attachment'`
+    );
+  } catch (error) {
+    if (messageOf(error).includes("no such table")) return [];
+    throw error;
+  }
+  if (!Array.isArray(rows)) return [];
+  const ids = /* @__PURE__ */ new Set();
+  for (const item of rows) {
+    const row = asRecord(item);
+    if (row == null || typeof row.id !== "string" || row.id === "") continue;
+    if (scope === "all") {
+      ids.add(row.id);
+      continue;
+    }
+    const metadata = parseJsonRecord(row.metadata);
+    if (metadata?.attachment_kind === "image") ids.add(row.id);
+  }
+  return [...ids].sort();
+}
+function createCleanupDatabase() {
+  return {
+    findConnectorIds(graph) {
+      const dbPath = pickDatabase(getyDatabasePath());
+      return findRoamConnectorIds(
+        graph,
+        dbPath,
+        (sql) => runSqliteWithRetry(dbPath, sql)
+      );
+    },
+    listAttachmentDocIds(connectorId, scope) {
+      const dbPath = pickDatabase(getyDatabasePath());
+      return listIndexedAttachmentDocIds(
+        connectorId,
+        scope,
+        dbPath,
+        (sql) => runSqliteWithRetry(dbPath, sql)
+      );
+    }
+  };
+}
 
 // src/native/cli.ts
 var CLI_CANDIDATES = [
@@ -1718,8 +1796,19 @@ function createNativeEngine(options) {
     return ensurePromise;
   }
   function sweep() {
-    sweepPromise ??= sweepStaging(stagingDir, Date.now(), options.reserved).catch(() => 0);
+    sweepPromise ??= sweepStaging(
+      stagingDir,
+      Date.now(),
+      options.reserved,
+      stagingSweepMaxAgeMs(options.waitMs)
+    ).catch(() => 0);
     return sweepPromise;
+  }
+  async function sweepAndPoll() {
+    const removed = await sweep();
+    if (removed === 0) return;
+    const source = await ensureSource();
+    await requestPoll(source);
   }
   async function doEnsureSource() {
     await Deno.mkdir(stagingDir, { recursive: true });
@@ -1854,7 +1943,7 @@ function createNativeEngine(options) {
     const name = await stagingNameFor(file.bytes, file.name);
     const path = `${stagingDir}/${name}`;
     await Deno.mkdir(stagingDir, { recursive: true });
-    await sweep();
+    await sweepAndPoll();
     let keep = false;
     let source = null;
     let tempPath = null;
@@ -1878,7 +1967,7 @@ function createNativeEngine(options) {
     }
   }
   async function extractStaged(name) {
-    await sweep();
+    await sweepAndPoll();
     const path = `${stagingDir}/${name}`;
     const present = await Deno.stat(path).then(() => true).catch(() => false);
     if (!present) return null;
@@ -1929,8 +2018,38 @@ function expandHome(path) {
   const home = Deno.env.get("HOME") ?? "";
   return `${home}${path.slice(1)}`;
 }
-var STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
-async function sweepStaging(dir, now = Date.now(), keep) {
+var STAGING_SWEEP_GRACE_MS = 60 * 1e3;
+function stagingSweepMaxAgeMs(waitMs) {
+  return Math.max(0, waitMs) + STAGING_SWEEP_GRACE_MS;
+}
+var STAGING_MAX_AGE_MS = stagingSweepMaxAgeMs(1e4);
+async function sweepExistingStaging(options) {
+  const stagingDir = expandHome(options.stagingDir);
+  const info = await Deno.stat(stagingDir).catch((error) => {
+    if (error instanceof Deno.errors.NotFound) return null;
+    throw error;
+  });
+  if (info == null || !info.isDirectory) return 0;
+  const removed = await sweepStaging(
+    stagingDir,
+    Date.now(),
+    options.reserved,
+    stagingSweepMaxAgeMs(options.waitMs)
+  );
+  if (removed === 0) return 0;
+  const gety = options.gety ?? ((args) => runGety(resolveCliPath(), args));
+  const list = folderSources(
+    await gety(["connector", "list", "--kind", "fs", "--json"])
+  );
+  const match = list.find(
+    (source) => source.root_path != null && samePath(source.root_path, stagingDir)
+  );
+  if (match != null) {
+    await gety(["connector", "poll", match.id, "--json"]).catch(() => null);
+  }
+  return removed;
+}
+async function sweepStaging(dir, now = Date.now(), keep, maxAgeMs = STAGING_MAX_AGE_MS) {
   let removed = 0;
   try {
     for await (const entry of Deno.readDir(dir)) {
@@ -1941,7 +2060,7 @@ async function sweepStaging(dir, now = Date.now(), keep) {
       const path = `${dir}/${entry.name}`;
       const info = await Deno.stat(path).catch(() => null);
       const mtime = info?.mtime?.getTime();
-      if (mtime == null || now - mtime < STAGING_MAX_AGE_MS) continue;
+      if (mtime == null || now - mtime < maxAgeMs) continue;
       await Deno.remove(path).catch(() => {
       });
       removed += 1;
@@ -2352,20 +2471,30 @@ async function resolveKinds(state, client) {
   }
   return { kinds: resolved, backfilled };
 }
-async function* reconcileAttachments(state, inputs, client) {
+function canRunSqlite() {
+  try {
+    return Deno.permissions.querySync({
+      name: "run",
+      command: "/usr/bin/sqlite3"
+    }).state === "granted";
+  } catch {
+    return true;
+  }
+}
+async function* reconcileAttachments(state, inputs, client, context = {}) {
   if (!inputs.enable_deletes) return;
   const deleteAll = !inputs.extract_attachments || inputs.ocr_mode === "off";
   if (!deleteAll && inputs.ocr_mode !== "pdf") return;
   let changedState = false;
-  const targetIds = [];
+  const targets = /* @__PURE__ */ new Set();
   if (deleteAll) {
-    for (const id of state.attachment_docs) targetIds.push(id);
+    for (const id of state.attachment_docs) targets.add(id);
   } else {
     const { kinds, backfilled } = await resolveKinds(state, client);
     if (backfilled) changedState = true;
     for (const id of state.attachment_docs) {
       const kind = kinds.get(id) ?? "orphan";
-      if (kind === "image" || kind === "orphan") targetIds.push(id);
+      if (kind === "image" || kind === "orphan") targets.add(id);
     }
     for (const [docId, record] of Object.entries(state.attachments)) {
       if (record.emitted === true || record.blockedByOcrMode === true) continue;
@@ -2376,6 +2505,29 @@ async function* reconcileAttachments(state, inputs, client) {
       }
     }
   }
+  const scope = deleteAll ? "all" : "image";
+  const graph = (context.graph ?? "").trim();
+  const database = context.database ?? (canRunSqlite() ? createCleanupDatabase() : null);
+  if (database != null && graph !== "") {
+    try {
+      const connectorIds = await database.findConnectorIds(graph);
+      if (connectorIds.length === 1) {
+        for (const id of await database.listAttachmentDocIds(
+          connectorIds[0],
+          scope
+        )) targets.add(id);
+      } else if (connectorIds.length > 1) {
+        console.warn(
+          "roam: multiple Roam connectors match this graph; skipping DB cleanup fallback"
+        );
+      }
+    } catch (error) {
+      console.warn(
+        `roam: attachment DB cleanup fallback skipped: ${messageOf(error).slice(0, 200)}`
+      );
+    }
+  }
+  const targetIds = [...targets];
   for (let start = 0; start < targetIds.length; start += CLEANUP_CHUNK_SIZE) {
     const chunk = targetIds.slice(start, start + CLEANUP_CHUNK_SIZE);
     for (const id of chunk) delete state.attachments[id];
@@ -2632,8 +2784,36 @@ function dueRetryRefs(state) {
   }
   return refs;
 }
+function canRunStagingCli() {
+  try {
+    return Deno.permissions.querySync({ name: "run" }).state === "granted";
+  } catch {
+    return true;
+  }
+}
+async function sweepStagingAtEntry(state, inputs, context) {
+  const injected = context.stagingSweep;
+  if (injected == null && !canRunStagingCli()) return;
+  try {
+    await sweepExistingStaging({
+      stagingDir: inputs.staging_path,
+      waitMs: inputs.native_wait_seconds * 1e3,
+      reserved: reservedStagedNames(state),
+      gety: injected?.gety
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(
+      `roam: staging cleanup skipped: ${message.slice(0, 200)}`
+    );
+  }
+}
 async function* pollAttachments(state, inputs, attachmentRefs, context, authoritative) {
-  yield* reconcileAttachments(state, inputs, context.client);
+  yield* reconcileAttachments(state, inputs, context.client, {
+    graph: context.graph,
+    database: context.cleanupDatabase
+  });
+  await sweepStagingAtEntry(state, inputs, context);
   if (!inputs.extract_attachments) {
     return;
   }
