@@ -110,6 +110,9 @@ async function resolveKinds(
 export type CleanupContext = {
 	/** Graph name used to locate this connector in Gety's database. */
 	graph?: string;
+	/** Host-resolved home and connector data directories (fallback: env). */
+	homeDir?: string;
+	dataDir?: string;
 	/** Injected in tests; production uses the read-only Gety database. */
 	database?: CleanupDatabase;
 };
@@ -119,7 +122,7 @@ function canRunSqlite(): boolean {
 	try {
 		return Deno.permissions.querySync({
 			name: 'run',
-			command: '/usr/bin/sqlite3',
+			command: 'sqlite3',
 		}).state === 'granted';
 	} catch {
 		// Runtimes without permission introspection still get the fallback.
@@ -172,7 +175,12 @@ export async function* reconcileAttachments(
 	const scope: IndexedAttachmentScope = deleteAll ? 'all' : 'image';
 	const graph = (context.graph ?? '').trim();
 	const database = context.database ??
-		(canRunSqlite() ? createCleanupDatabase() : null);
+		(canRunSqlite()
+			? createCleanupDatabase({
+				homeDir: context.homeDir,
+				dataDir: context.dataDir,
+			})
+			: null);
 	if (database != null && graph !== '') {
 		try {
 			const connectorIds = await database.findConnectorIds(graph);

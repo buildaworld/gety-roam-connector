@@ -23,6 +23,7 @@ import { refreshAttachmentDocs, type RoamState } from '../state.ts';
 import type { CleanupDatabase } from '../native/db.ts';
 import {
 	createNativeEngine,
+	expandHome,
 	type NativeEngine,
 	sweepExistingStaging,
 } from '../native/engine.ts';
@@ -33,7 +34,7 @@ import {
 	extractStagedAttachment,
 } from './extract.ts';
 import { reconcileAttachments } from './cleanup.ts';
-import { downloadAttachment, probeAttachment } from './fetch.ts';
+import { downloadAttachment, isAbortError, probeAttachment } from './fetch.ts';
 import { LINK_VERSION, planAttachments } from './plan.ts';
 import {
 	attachmentDocId,
@@ -79,6 +80,9 @@ const PROBE_CONCURRENCY = 8;
 export type AttachmentContext = {
 	graph: string;
 	signal: AbortSignal;
+	/** Host-resolved home and connector data directories (fallback: env). */
+	homeDir?: string;
+	dataDir?: string;
 	pageTitles: ReadonlyMap<string, string>;
 	/** Last edit time of each page, so attachments inherit a real timestamp. */
 	pageUpdatedAt: ReadonlyMap<string, number | null>;
@@ -129,11 +133,16 @@ function nativeEngineFor(
 	if (inputs.ocr_mode === 'off') {
 		return undefined;
 	}
-	const stagingDir = requireWritableStaging(inputs.staging_path);
+	const stagingDir = requireWritableStaging(
+		inputs.staging_path,
+		context.homeDir,
+	);
 	return createNativeEngine({
 		stagingDir,
 		waitMs: inputs.native_wait_seconds * 1000,
 		signal: context.signal,
+		homeDir: context.homeDir,
+		dataDir: context.dataDir,
 		reserved,
 	});
 }
@@ -161,7 +170,7 @@ export function requireWritableStaging(
 	// Expand before touching the disk. Gety runs the connector from a working
 	// directory it cannot write to, so a literal "~/…" reaches mkdir as a
 	// relative path named "~" and fails with a read-only file system.
-	const dir = path.startsWith('~') ? `${home}${path.slice(1)}` : path;
+	const dir = expandHome(path, home);
 	try {
 		Deno.mkdirSync(dir, { recursive: true });
 	} catch (error) {
@@ -219,6 +228,7 @@ async function sweepStagingAtEntry(
 	try {
 		await sweepExistingStaging({
 			stagingDir: inputs.staging_path,
+			homeDir: context.homeDir,
 			waitMs: inputs.native_wait_seconds * 1000,
 			reserved: reservedStagedNames(state),
 			gety: injected?.gety,
@@ -239,17 +249,21 @@ export async function* pollAttachments(
 	/** True when this poll read every page, so absences prove deletions. */
 	authoritative: boolean,
 ): AsyncGenerator<PollResult, void, unknown> {
+	if (context.signal.aborted) return;
 	// Strategy convergence happens before anything else: narrowing ocr_mode or
 	// turning attachments off retires the documents that are no longer in scope
 	// via the official delete event, in resumable chunks.
 	yield* reconcileAttachments(state, inputs, context.client, {
 		graph: context.graph,
+		homeDir: context.homeDir,
+		dataDir: context.dataDir,
 		database: context.cleanupDatabase,
 	});
+	if (context.signal.aborted) return;
 	// Stale copies from an interrupted poll must also be cleaned when this poll
 	// has no extraction work at all (attachments disabled, off mode, or batch 0).
 	await sweepStagingAtEntry(state, inputs, context);
-	if (!inputs.extract_attachments) {
+	if (context.signal.aborted || !inputs.extract_attachments) {
 		return;
 	}
 
@@ -305,8 +319,11 @@ export async function* pollAttachments(
 
 	const validators = new Map<string, string | null>();
 	await runLimited(toProbe, PROBE_CONCURRENCY, async (url) => {
-		validators.set(url, await probeAttachment(url, context.signal));
+		if (context.signal.aborted) return;
+		const validator = await probeAttachment(url, context.signal);
+		if (!context.signal.aborted) validators.set(url, validator);
 	});
+	if (context.signal.aborted) return;
 
 	const plan = planAttachments(refs, state, {
 		enabled: true,
@@ -344,10 +361,25 @@ export async function* pollAttachments(
 	let deferred = 0;
 
 	for (let start = 0; start < batch.length; start += concurrency) {
+		if (context.signal.aborted) return;
 		const chunk = batch.slice(start, start + concurrency);
-		const results = await Promise.all(
-			chunk.map((ref) => extractOne(ref, state, settings, context, maxBytes)),
-		);
+		let results: OneResult[];
+		try {
+			results = await Promise.all(
+				chunk.map((ref) => extractOne(ref, state, settings, context, maxBytes)),
+			);
+		} catch (error) {
+			if (context.signal.aborted || isAbortError(error)) return;
+			throw error;
+		}
+		if (
+			context.signal.aborted ||
+			results.some((result) =>
+				(result as { aborted?: boolean }).aborted === true
+			)
+		) {
+			return;
+		}
 
 		const upserts: ReturnType<typeof upsert>[] = [];
 		for (const result of results) {
@@ -373,8 +405,9 @@ export async function* pollAttachments(
 
 	// A burst of documents no longer floods one frame: the chunk loop above
 	// already handed them over in pieces, each with the state that records it.
-	const removed = plan.removedIds.map((id) => del(id));
-	for (const id of plan.removedIds) {
+	const removedIds = inputs.enable_deletes ? plan.removedIds : [];
+	const removed = removedIds.map((id) => del(id));
+	for (const id of removedIds) {
 		delete state.attachments[id];
 	}
 	refreshAttachmentDocs(state);
@@ -402,6 +435,8 @@ type OneResult =
 		deferred: boolean;
 		/** Still queued rather than answered: no engine, not indexed yet. */
 		pending?: boolean;
+		/** Cancelled by the host; state must stay untouched. */
+		aborted?: boolean;
 	};
 
 /** The wait this failure earns, given how many came before it. */
@@ -414,6 +449,43 @@ function backoff(
 
 /** Downloads and extracts one file, recording the outcome in `state`. */
 async function extractOne(
+	ref: AttachmentRef,
+	state: RoamState,
+	settings: EngineSettings,
+	context: AttachmentContext,
+	maxBytes: number,
+): Promise<OneResult> {
+	if (context.signal.aborted) {
+		return { ok: false, deferred: false, aborted: true };
+	}
+	const docId = attachmentDocId(ref.pageUid, ref.url);
+	const hadRecord = Object.prototype.hasOwnProperty.call(
+		state.attachments,
+		docId,
+	);
+	const previousRecord = state.attachments[docId];
+	const aborted = (): OneResult => {
+		if (hadRecord) state.attachments[docId] = previousRecord;
+		else delete state.attachments[docId];
+		return { ok: false, deferred: false, aborted: true };
+	};
+	try {
+		const result = await extractOneInner(
+			ref,
+			state,
+			settings,
+			context,
+			maxBytes,
+		);
+		return context.signal.aborted ? aborted() : result;
+	} catch (error) {
+		if (context.signal.aborted || isAbortError(error)) return aborted();
+		throw error;
+	}
+}
+
+/** The un-cancelled body of {@link extractOne}; outer wrapper guards state. */
+async function extractOneInner(
 	ref: AttachmentRef,
 	state: RoamState,
 	settings: EngineSettings,

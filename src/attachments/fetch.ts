@@ -30,6 +30,23 @@ export const DEFAULT_MAX_BYTES = MAX_DOWNLOAD_BYTES;
 
 const DOWNLOAD_TIMEOUT_MS = 60_000;
 
+class BodyTooLargeError extends Error {}
+
+/** Why a caller signal aborted, preserving the standard AbortError shape. */
+export function abortReason(signal: AbortSignal): unknown {
+	const reason = signal.reason;
+	if (reason instanceof Error) return reason;
+	if (typeof DOMException !== 'undefined' && reason instanceof DOMException) {
+		return reason;
+	}
+	return new DOMException('Aborted', 'AbortError');
+}
+
+export function isAbortError(error: unknown): boolean {
+	return typeof error === 'object' && error !== null &&
+		(error as { name?: unknown }).name === 'AbortError';
+}
+
 /**
  * A plain `fetch` identifies as Deno, which several image CDNs answer with 403,
  * so the download presents itself as a browser.
@@ -66,6 +83,7 @@ export async function probeAttachment(
 	url: string,
 	signal: AbortSignal,
 ): Promise<string | null> {
+	if (signal.aborted) return null;
 	try {
 		const response = await fetch(url, {
 			method: 'HEAD',
@@ -123,9 +141,46 @@ async function fetchOnce(
 	} catch (error) {
 		if (signal.aborted || !isConnectFailure(error)) throw error;
 		await new Promise((resolve) => setTimeout(resolve, 400));
-		if (signal.aborted) throw error;
+		if (signal.aborted) throw abortReason(signal);
 		return await fetch(url, init);
 	}
+}
+
+async function readBodyLimited(
+	response: Response,
+	maxBytes: number,
+): Promise<Uint8Array> {
+	const body = response.body;
+	if (body == null) return new Uint8Array(0);
+	const reader = body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (value == null || value.byteLength === 0) continue;
+			if (total + value.byteLength > maxBytes) {
+				await reader.cancel().catch(() => {});
+				throw new BodyTooLargeError();
+			}
+			chunks.push(value);
+			total += value.byteLength;
+		}
+	} finally {
+		try {
+			reader.releaseLock();
+		} catch {
+			// The stream may already be closed/errored; nothing else to release.
+		}
+	}
+	const bytes = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return bytes;
 }
 
 export async function downloadAttachment(
@@ -133,6 +188,7 @@ export async function downloadAttachment(
 	signal: AbortSignal,
 	maxBytes = DEFAULT_MAX_BYTES,
 ): Promise<Downloaded | DownloadFailure> {
+	if (signal.aborted) throw abortReason(signal);
 	const requestSignal = AbortSignal.any([
 		signal,
 		AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
@@ -145,7 +201,12 @@ export async function downloadAttachment(
 			requestSignal,
 		);
 	} catch (error) {
+		if (signal.aborted) throw abortReason(signal);
 		return { permanent: false, reason: `download failed: ${messageOf(error)}` };
+	}
+	if (signal.aborted) {
+		await response.body?.cancel().catch(() => {});
+		throw abortReason(signal);
 	}
 
 	if (!response.ok) {
@@ -171,14 +232,16 @@ export async function downloadAttachment(
 
 	let bytes: Uint8Array;
 	try {
-		bytes = new Uint8Array(await response.arrayBuffer());
+		bytes = await readBodyLimited(response, maxBytes);
 	} catch (error) {
+		if (signal.aborted) throw abortReason(signal);
+		if (error instanceof BodyTooLargeError) {
+			return { permanent: true, reason: 'exceeds the fetch limit' };
+		}
 		return { permanent: false, reason: `read failed: ${messageOf(error)}` };
 	}
 
-	if (bytes.length > maxBytes) {
-		return { permanent: true, reason: 'exceeds the fetch limit' };
-	}
+	if (signal.aborted) throw abortReason(signal);
 
 	// A share link that needs a login answers 200 with a web page; indexing that
 	// HTML as if it were the document would be worse than leaving it out.

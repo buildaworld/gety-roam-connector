@@ -81,3 +81,29 @@ Deno.test('a rejected query is not retried, only cheaper shapes are tried', asyn
 	assertEquals(message.includes('400'), true);
 	assertEquals(message.includes('Invalid keyword'), true);
 });
+
+Deno.test('caller abort stops Roam HTTP retries immediately', async () => {
+	const controller = new AbortController();
+	let calls = 0;
+	const transport: Transport = () => {
+		calls += 1;
+		controller.abort();
+		return Promise.reject(new DOMException('Aborted', 'AbortError'));
+	};
+	const client = createRoamClient({
+		graph: 'demo',
+		apiToken: 'token',
+		transport,
+		signal: controller.signal,
+		capabilities: {},
+	});
+	let abortError: unknown = null;
+	try {
+		await client.listPageUids({ limit: 1 });
+	} catch (error) {
+		abortError = error;
+	}
+	assertEquals((abortError as { name?: string } | null)?.name, 'AbortError');
+	// No backoff retries after the caller cancelled the poll.
+	assertEquals(calls, 1);
+});

@@ -86,6 +86,30 @@ Deno.test('renderPageContent rewrites highlights and drops style macros', () => 
 	);
 });
 
+Deno.test('style macro stripping keeps ordinary hyphenated hashtags', () => {
+	const content = renderPageContent(pageOf([
+		block('a', 'Review #follow-up and #machine-learning in #2026-Q1', {
+			order: 0,
+		}),
+		block(
+			'b',
+			'#.bg-red-200 #c-aqua #rc-red #bc-blue #bg-green-100 #text-purple-500 #hover:underline done',
+			{ order: 1 },
+		),
+	]));
+
+	assertEquals(
+		content,
+		[
+			'# Notes',
+			'',
+			'- Review #follow-up and #machine-learning in #2026-Q1',
+			'- done',
+			'',
+		].join('\n'),
+	);
+});
+
 Deno.test('renderPageContent promotes a heading block out of the outline', () => {
 	const content = renderPageContent(pageOf([
 		block('a', 'Section', { order: 0, heading: 2 }),

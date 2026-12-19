@@ -23,28 +23,56 @@ export function isRetryableStatus(status: number): boolean {
 	return status === 408 || status === 429 || status >= 500;
 }
 
-export function sleep(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.resolve();
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => {
+			signal?.removeEventListener('abort', onAbort);
+			resolve();
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve();
+		};
+		signal?.addEventListener('abort', onAbort, { once: true });
+	});
+}
+
+export function abortReason(signal?: AbortSignal): unknown {
+	const reason = signal?.reason;
+	if (reason instanceof Error) return reason;
+	if (typeof DOMException !== 'undefined' && reason instanceof DOMException) {
+		return reason;
+	}
+	return new DOMException('Aborted', 'AbortError');
 }
 
 export async function requestWithRetry(
 	url: string,
 	init: RequestInit,
 	fetcher: Fetcher,
+	callerSignal?: AbortSignal,
 ): Promise<Response> {
 	let lastError: unknown;
 
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-		const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+		if (callerSignal?.aborted) throw abortReason(callerSignal);
+		const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+		const signal = callerSignal
+			? AbortSignal.any([callerSignal, timeoutSignal])
+			: timeoutSignal;
 		let response: Response;
 		try {
 			response = await fetcher(url, { ...init, signal });
+			if (callerSignal?.aborted) throw abortReason(callerSignal);
 		} catch (error) {
+			if (callerSignal?.aborted) throw abortReason(callerSignal);
 			lastError = error;
 			if (attempt === MAX_ATTEMPTS) {
 				break;
 			}
-			await sleep(Math.min(1000 * 2 ** attempt, MAX_BACKOFF_MS));
+			await sleep(Math.min(1000 * 2 ** attempt, MAX_BACKOFF_MS), callerSignal);
+			if (callerSignal?.aborted) throw abortReason(callerSignal);
 			continue;
 		}
 
@@ -53,9 +81,10 @@ export async function requestWithRetry(
 		}
 		// The body is not read; release the connection before waiting.
 		await response.body?.cancel().catch(() => {});
-		await sleep(retryDelayMs(response, attempt));
+		await sleep(retryDelayMs(response, attempt), callerSignal);
 	}
 
+	if (callerSignal?.aborted) throw abortReason(callerSignal);
 	const message = lastError instanceof Error
 		? lastError.message
 		: String(lastError);
@@ -112,23 +141,34 @@ export async function fetchJsonWithRetry(
 	init: RequestInit,
 	fetcher: Fetcher,
 	route: string,
+	callerSignal?: AbortSignal,
 ): Promise<unknown> {
 	let lastError: unknown;
 
 	for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-		const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+		if (callerSignal?.aborted) throw abortReason(callerSignal);
+		const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+		const signal = callerSignal
+			? AbortSignal.any([callerSignal, timeoutSignal])
+			: timeoutSignal;
 		try {
 			const response = await fetcher(url, { ...init, signal });
+			if (callerSignal?.aborted) {
+				await response.body?.cancel().catch(() => {});
+				throw abortReason(callerSignal);
+			}
 			if (!response.ok) {
 				if (isRetryableStatus(response.status) && attempt < MAX_ATTEMPTS) {
 					await response.body?.cancel().catch(() => {});
-					await sleep(retryDelayMs(response, attempt));
+					await sleep(retryDelayMs(response, attempt), callerSignal);
+					if (callerSignal?.aborted) throw abortReason(callerSignal);
 					continue;
 				}
 				throw await describeHttpError(route, response);
 			}
 			return await readJson(route, response);
 		} catch (error) {
+			if (callerSignal?.aborted) throw abortReason(callerSignal);
 			// A reply from the server is final; a broken pipe is not.
 			if (error instanceof ApiError) {
 				throw error;
@@ -137,10 +177,11 @@ export async function fetchJsonWithRetry(
 			if (attempt === MAX_ATTEMPTS) {
 				break;
 			}
-			await sleep(Math.min(1000 * 2 ** attempt, MAX_BACKOFF_MS));
+			await sleep(Math.min(1000 * 2 ** attempt, MAX_BACKOFF_MS), callerSignal);
 		}
 	}
 
+	if (callerSignal?.aborted) throw abortReason(callerSignal);
 	const message = lastError instanceof Error
 		? lastError.message
 		: String(lastError);

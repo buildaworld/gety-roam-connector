@@ -86,10 +86,23 @@ export type WalkContext = {
 	inputs: SyncInputs;
 	graph: string;
 	signal: AbortSignal;
+	/** Host-resolved home and connector data directories (fallback: env). */
+	homeDir?: string;
+	dataDir?: string;
 	state: RoamState;
 	/** The last walk was complete and recent, so a short poll suffices. */
 	probeNewPages: boolean;
 };
+
+/** The page scope shared by the page walk and attachment collection. */
+export function isIndexablePage(
+	page: RoamPage,
+	includeDailyNotes: boolean,
+): boolean {
+	if (!includeDailyNotes && isDailyNoteUid(page.uid)) return false;
+	if (page.blocks.length === 0 && isStyleRefTitle(page.title)) return false;
+	return true;
+}
 
 export type PagePlan = {
 	updates: ReturnType<typeof upsert>[];
@@ -141,6 +154,7 @@ export async function buildPagePlan(
 		backlinks?: BacklinkIndex;
 		/** Drop every edge and rebuild from this walk (a complete read). */
 		rebuildBacklinks?: boolean;
+		signal?: AbortSignal;
 	},
 ): Promise<PagePlan> {
 	const snapshot: Record<string, string> = {};
@@ -181,15 +195,12 @@ export async function buildPagePlan(
 	const titleByUid = new Map(pages.map((page) => [page.uid, page.title]));
 
 	for (const page of pages) {
+		if (options.signal?.aborted) {
+			throw new DOMException('Aborted', 'AbortError');
+		}
 		// Excluded before `seen` and the watermark so an excluded page cannot
 		// keep the walk looking incomplete.
-		if (!options.includeDailyNotes && isDailyNoteUid(page.uid)) {
-			continue;
-		}
-		// A page named after a style (`c-red`, `.bg-red-200`) exists only because
-		// someone coloured a block. With no blocks of its own it is not a note,
-		// and indexing it fills search with near-empty documents.
-		if (page.blocks.length === 0 && isStyleRefTitle(page.title)) {
+		if (!isIndexablePage(page, options.includeDailyNotes)) {
 			continue;
 		}
 
@@ -250,6 +261,7 @@ export async function buildPagePlan(
 export async function* syncGraph(
 	context: WalkContext,
 ): AsyncGenerator<PollResult, void, unknown> {
+	if (context.signal.aborted) return;
 	if (context.probeNewPages && context.client.capabilities.created !== false) {
 		yield* probeNewPages(context);
 		return;
@@ -295,7 +307,7 @@ function indexOf(state: RoamState): BacklinkIndex {
 async function* readAllPages(
 	context: WalkContext,
 ): AsyncGenerator<PollResult, void, unknown> {
-	const { state, inputs, graph, client } = context;
+	const { state, inputs, graph, client, signal } = context;
 	state.seen = [];
 
 	// The uids first, then the pages a chunk at a time: one pull of the whole
@@ -308,14 +320,17 @@ async function* readAllPages(
 	});
 	const pages: RoamPage[] = [];
 	for (let start = 0; start < uids.length; start += PAGE_CHUNK_SIZE) {
+		if (signal.aborted) return;
 		const chunk = uids.slice(start, start + PAGE_CHUNK_SIZE);
 		const read = await client.listPages({
 			limit: chunk.length,
 			namespace,
 			uids: chunk,
 		});
+		if (signal.aborted) return;
 		pages.push(...read);
 	}
+	if (signal.aborted) return;
 
 	const plan = await buildPagePlan(pages, {
 		snapshot: state.snapshot,
@@ -326,6 +341,7 @@ async function* readAllPages(
 		knownTitles: state.titles,
 		editedWatermark: state.edited_watermark,
 		rebuildBacklinks: true,
+		signal,
 	});
 
 	state.snapshot = mergeSnapshots(state.snapshot, plan.snapshot);
@@ -348,6 +364,7 @@ async function* readAllPages(
 	// Every page was rewritten from the rebuilt index, so nothing is pending.
 	state.refresh_uids = [];
 
+	if (signal.aborted) return;
 	yield* emitUpdates(plan.updates);
 	yield { updates: [], state: { ...state } };
 
@@ -366,7 +383,7 @@ async function* readAllPages(
 async function* probeNewPages(
 	context: WalkContext,
 ): AsyncGenerator<PollResult, void, unknown> {
-	const { state, inputs, graph, client, signal } = context;
+	const { state, inputs, graph, client, signal, homeDir, dataDir } = context;
 	const previous = state.created_watermark;
 	const namespace = namespaceForQuery(inputs.namespace);
 	const window = { limit: NEW_PAGE_READ_LIMIT, namespace };
@@ -385,6 +402,7 @@ async function* probeNewPages(
 		pages = await client.listPages(window);
 	}
 
+	if (signal.aborted) return;
 	const byUid = new Map<string, RoamPage>();
 	const fresh = pages.filter((page: RoamPage) =>
 		previous == null || page.createdAtMs == null || page.createdAtMs > previous
@@ -457,6 +475,7 @@ async function* probeNewPages(
 		return;
 	}
 
+	if (signal.aborted) return;
 	const plan = await buildPagePlan([...byUid.values()], {
 		snapshot: state.snapshot,
 		watermark: state.created_watermark,
@@ -468,6 +487,7 @@ async function* probeNewPages(
 		// A short poll only read a few pages, so its edges are merged into the
 		// ones learned before instead of replacing them.
 		backlinks: { page_refs: state.page_refs, backlinks: state.backlinks },
+		signal,
 	});
 
 	// The probe is not a complete index, so the snapshot only grows here and
@@ -489,30 +509,39 @@ async function* probeNewPages(
 	state.seen = [];
 	state.phase = 'pages';
 
+	if (signal.aborted) return;
 	yield* emitUpdates(plan.updates);
 	yield { updates: [], state: { ...state } };
+	if (signal.aborted) return;
 
 	// A short poll still has attachments to deal with: the pages it just read may
 	// have gained a file, and a record left pending by an earlier poll needs
 	// another attempt. Without this the image someone pasted would wait for the
 	// next full scan, two hours away.
 	const posted = [...byUid.values()];
+	const eligiblePosted = posted.filter((page) =>
+		isIndexablePage(page, inputs.include_daily_notes)
+	);
 	yield* pollAttachments(
 		state,
 		inputs,
-		posted.flatMap((page) => collectAttachments(page)),
+		eligiblePosted.flatMap((page) => collectAttachments(page)),
 		{
 			graph,
 			signal,
+			homeDir,
+			dataDir,
 			// Titles from the whole graph, not just this poll: a retried record
 			// belongs to a page that was not read, and its lineage header must
 			// still name that page.
 			pageTitles: new Map([
 				...Object.entries(state.titles),
-				...posted.map((page) => [page.uid, page.title] as [string, string]),
+				...eligiblePosted.map((page) =>
+					[page.uid, page.title] as [string, string]
+				),
 			]),
 			pageUpdatedAt: new Map(
-				posted.map((page) => [page.uid, page.editedAtMs]),
+				eligiblePosted.map((page) => [page.uid, page.editedAtMs]),
 			),
 			openTarget: inputs.open_target,
 			// A page this poll read but did not change cannot have gained a file,
@@ -572,12 +601,13 @@ async function* finishWalk(
 	/** Pages whose document this walk rewrote; see `pollAttachments`. */
 	changed: readonly string[],
 ): AsyncGenerator<PollResult, void, unknown> {
-	const { state, inputs, graph, signal, client } = context;
+	const { state, inputs, graph, signal, client, homeDir, dataDir } = context;
 	const live = new Set(state.seen);
 	const deletions = inputs.enable_deletes
 		? state.known.filter((uid) => !live.has(uid)).sort()
 		: [];
 
+	if (signal.aborted) return;
 	// Deletions are yielded first so the index never holds both a removed page
 	// and its attachments.
 	if (deletions.length > 0) {
@@ -594,16 +624,26 @@ async function* finishWalk(
 	state.known = state.known.filter((uid) => !gone.has(uid)).sort();
 	state.snapshot = pruneSnapshot(state.snapshot, [...live]);
 
-	const pageTitles = new Map(pages.map((page) => [page.uid, page.title]));
+	const eligiblePages = pages.filter((page) =>
+		isIndexablePage(page, inputs.include_daily_notes)
+	);
+	if (signal.aborted) return;
+	const pageTitles = new Map(
+		eligiblePages.map((page) => [page.uid, page.title]),
+	);
 	yield* pollAttachments(
 		state,
 		inputs,
-		pages.flatMap((page) => collectAttachments(page)),
+		eligiblePages.flatMap((page) => collectAttachments(page)),
 		{
 			graph,
 			signal,
+			homeDir,
+			dataDir,
 			pageTitles,
-			pageUpdatedAt: new Map(pages.map((page) => [page.uid, page.editedAtMs])),
+			pageUpdatedAt: new Map(
+				eligiblePages.map((page) => [page.uid, page.editedAtMs]),
+			),
 			openTarget: inputs.open_target,
 			changedPages: new Set(changed),
 			client,

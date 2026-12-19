@@ -21,8 +21,10 @@ import {
 	stagingSweepMaxAgeMs,
 	sweepStaging,
 } from './engine.ts';
+import { resolve } from 'node:path';
 import {
 	findRoamConnectorIds,
+	getyDatabasePath,
 	isMissingTableError,
 	isSqliteBusyError,
 	listIndexedAttachmentDocIds,
@@ -315,6 +317,110 @@ Deno.test('the staging path expands a home prefix', () => {
 		`${home}/.gety-roam-staging`,
 	);
 	assertEquals(expandHome('/tmp/staging'), '/tmp/staging');
+	assertEquals(
+		expandHome('~/roam-staging', '/host/homedir'),
+		'/host/homedir/roam-staging',
+	);
+	// An explicit empty host homeDir must fall back to HOME/USERPROFILE, never "/".
+	const fallbackHome = (Deno.env.get('HOME') ??
+		Deno.env.get('USERPROFILE') ?? '').replace(/[\\/]+$/, '');
+	assertEquals(expandHome('~/x', ''), `${fallbackHome}/x`);
+	assertEquals(
+		expandHome('~/x', '   '),
+		`${fallbackHome}/x`,
+	);
+});
+
+Deno.test('getyDatabasePath prefers 4-level connector dataDir and falls back to legacy HOME', () => {
+	const dataDir = '/host/data/connectors/deno/roam/data';
+	assertEquals(
+		getyDatabasePath({ homeDir: '/nonexistent-home', dataDir }),
+		resolve(dataDir, '../../../../database'),
+	);
+	assertEquals(
+		getyDatabasePath('/nonexistent-home', dataDir),
+		resolve(dataDir, '../../../../database'),
+	);
+	assertEquals(
+		getyDatabasePath('/legacy/account'),
+		'/legacy/account/Library/Application Support/ai.gety/data/database',
+	);
+});
+
+Deno.test('getyDatabasePath probes existing 4-level/3-level dataDir layouts and legacy home', async () => {
+	const root = await Deno.makeTempDir({ prefix: 'roam-dbpath-' });
+	try {
+		// Real Gety 0.8 layout: <app_data>/connectors/deno/roam/data -> ../../../../database
+		const data4 = `${root}/app4/connectors/deno/roam/data`;
+		const db4 = `${root}/app4/database`;
+		await Deno.mkdir(data4, { recursive: true });
+		await Deno.mkdir(db4, { recursive: true });
+		assertEquals(getyDatabasePath({ dataDir: data4 }), db4);
+
+		// Older 3-level assumption: <root>/level3/connectors/deno/roam -> ../../../database
+		const data3 = `${root}/level3/connectors/deno/roam`;
+		const db3 = `${root}/level3/database`;
+		await Deno.mkdir(data3, { recursive: true });
+		await Deno.mkdir(db3, { recursive: true });
+		assertEquals(getyDatabasePath({ dataDir: data3 }), db3);
+
+		// Last-resort host homeDir when neither relative database layout exists.
+		const dataEmpty = `${root}/empty/connectors/deno/roam/data`;
+		const legacyHome = `${root}/legacyhome`;
+		const legacyDb =
+			`${legacyHome}/Library/Application Support/ai.gety/data/database`;
+		await Deno.mkdir(dataEmpty, { recursive: true });
+		await Deno.mkdir(legacyDb, { recursive: true });
+		assertEquals(
+			getyDatabasePath({ homeDir: legacyHome, dataDir: dataEmpty }),
+			legacyDb,
+		);
+
+		// Virtual non-existent paths default to the 4-level layout when the
+		// fallback home also has no legacy database directory.
+		const virtual = '/host/data/connectors/deno/roam/data';
+		assertEquals(
+			getyDatabasePath({ homeDir: '/nonexistent-home', dataDir: virtual }),
+			resolve(virtual, '../../../../database'),
+		);
+	} finally {
+		await Deno.remove(root, { recursive: true }).catch(() => {});
+	}
+});
+
+Deno.test('a staged name hashes a Uint8Array view without copying it', async () => {
+	const view = new TextEncoder().encode('xbc').subarray(1);
+	const one = await stagingNameFor(view, 'note.txt');
+	const two = await stagingNameFor(new TextEncoder().encode('bc'), 'note.txt');
+	assertEquals(one, two);
+	assertEquals(one.endsWith('.txt'), true);
+	assertEquals(one.length, 32 + 4);
+});
+
+Deno.test('the native engine expands staging against host homeDir', async () => {
+	const home = await Deno.makeTempDir({ prefix: 'roam-home-' });
+	try {
+		const calls: string[][] = [];
+		const staging = `${home}/roam-staging`;
+		const engine = createNativeEngine({
+			stagingDir: '~/roam-staging',
+			homeDir: home,
+			waitMs: 100,
+			signal: new AbortController().signal,
+			gety: fakeGety(calls, [{ id: 'folder_test', root_path: staging }]),
+			readRows: (_sourceId, names) =>
+				Promise.resolve(rowFor(names[0], 'Invoice 42')),
+			sleep: () => Promise.resolve(),
+		});
+		const result = await engine.extract({
+			name: 'scan.png',
+			bytes: new Uint8Array([1, 2, 3]),
+		});
+		assertEquals(result.status, 'completed');
+		assertEquals(await exists(staging), true);
+	} finally {
+		await Deno.remove(home, { recursive: true }).catch(() => {});
+	}
 });
 
 Deno.test('native rows keep the fields the extraction needs', () => {

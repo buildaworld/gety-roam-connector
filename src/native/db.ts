@@ -10,6 +10,32 @@
 const DATABASE_DIR_RELATIVE =
 	'Library/Application Support/ai.gety/data/database';
 
+const DATA_DIR_DATABASE_RELATIVE = '../../../../database';
+const LEGACY_DATA_DIR_DATABASE_RELATIVE = '../../../database';
+
+/** Resolve `relative` against an absolute base with the host's path separator. */
+function resolveRelativePath(base: string, relative: string): string {
+	const windows = /^[A-Za-z]:[\\/]/.test(base) ||
+		(base.includes('\\') && !base.includes('/'));
+	const separator = windows ? '\\' : '/';
+	const tokens = base.trim().split(/[\\/]+/);
+	let drive = '';
+	if (windows && /^[A-Za-z]:$/.test(tokens[0] ?? '')) {
+		drive = tokens.shift() ?? '';
+	}
+	const parts = tokens.filter((part) => part !== '' && part !== '.');
+	for (const segment of relative.split(/[\\/]+/)) {
+		if (segment === '' || segment === '.') continue;
+		if (segment === '..') {
+			if (parts.length > 0) parts.pop();
+		} else {
+			parts.push(segment);
+		}
+	}
+	if (windows) return `${drive}${separator}${parts.join(separator)}`;
+	return `${base.trim().startsWith('/') ? '/' : ''}${parts.join(separator)}`;
+}
+
 export const NATIVE_REQUIRED_COLUMNS = [
 	'title',
 	'extraction_status',
@@ -36,8 +62,53 @@ export function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-export function getyDatabasePath(home = Deno.env.get('HOME') ?? ''): string {
-	return `${home}/${DATABASE_DIR_RELATIVE}`;
+export type DatabasePathOptions = {
+	homeDir?: string;
+	dataDir?: string;
+};
+
+export function getyDatabasePath(
+	homeOrOptions: string | DatabasePathOptions = Deno.env.get('HOME') ?? '',
+	dataDir = '',
+): string {
+	const home = typeof homeOrOptions === 'string'
+		? homeOrOptions
+		: (homeOrOptions.homeDir ?? '');
+	const connectorDataDir = typeof homeOrOptions === 'string'
+		? dataDir
+		: (homeOrOptions.dataDir ?? '');
+	const fallbackHome =
+		(home || Deno.env.get('HOME') || Deno.env.get('USERPROFILE') || '')
+			.trim()
+			.replace(/[\\/]+$/, '');
+	if (connectorDataDir.trim() !== '') {
+		const primary = resolveRelativePath(
+			connectorDataDir,
+			DATA_DIR_DATABASE_RELATIVE,
+		);
+		const legacyLayout = resolveRelativePath(
+			connectorDataDir,
+			LEGACY_DATA_DIR_DATABASE_RELATIVE,
+		);
+		const candidates = [primary, legacyLayout];
+		if (fallbackHome !== '') {
+			candidates.push(`${fallbackHome}/${DATABASE_DIR_RELATIVE}`);
+		}
+		for (const candidate of candidates) {
+			try {
+				if (Deno.statSync(candidate).isDirectory) return candidate;
+			} catch (error) {
+				if (
+					!(error instanceof Deno.errors.NotFound) &&
+					!(error instanceof Deno.errors.PermissionDenied)
+				) {
+					throw error;
+				}
+			}
+		}
+		return primary;
+	}
+	return fallbackHome === '' ? '' : `${fallbackHome}/${DATABASE_DIR_RELATIVE}`;
 }
 
 /** The stable name first, then whatever date-stamped database exists. */
@@ -88,7 +159,7 @@ export async function runSqliteOnce(
 	// SQL goes on stdin: a long IN (...) list would otherwise run into ARG_MAX.
 	// The busy timeout keeps a read from failing while Gety commits its own
 	// extraction state.
-	const command = new Deno.Command('/usr/bin/sqlite3', {
+	const command = new Deno.Command('sqlite3', {
 		args: ['-readonly', '-json', '-cmd', '.timeout 5000', dbPath],
 		stdin: 'piped',
 		stdout: 'piped',
@@ -340,10 +411,12 @@ export async function listIndexedAttachmentDocIds(
 }
 
 /** Production read-only database view for orphan attachment cleanup. */
-export function createCleanupDatabase(): CleanupDatabase {
+export function createCleanupDatabase(
+	options: DatabasePathOptions = {},
+): CleanupDatabase {
 	return {
 		findConnectorIds(graph) {
-			const dbPath = pickDatabase(getyDatabasePath());
+			const dbPath = pickDatabase(getyDatabasePath(options));
 			return findRoamConnectorIds(
 				graph,
 				dbPath,
@@ -351,7 +424,7 @@ export function createCleanupDatabase(): CleanupDatabase {
 			);
 		},
 		listAttachmentDocIds(connectorId, scope) {
-			const dbPath = pickDatabase(getyDatabasePath());
+			const dbPath = pickDatabase(getyDatabasePath(options));
 			return listIndexedAttachmentDocIds(
 				connectorId,
 				scope,

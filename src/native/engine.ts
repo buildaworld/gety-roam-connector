@@ -37,6 +37,9 @@ export type NativeEngineOptions = {
 	stagingDir: string;
 	waitMs: number;
 	signal: AbortSignal;
+	/** Host-resolved home and connector data directories (fallback: env). */
+	homeDir?: string;
+	dataDir?: string;
 	/** Overrides the CLI lookup; `GETY_CLI_PATH` also works. */
 	cliPath?: string;
 	/** How long a poll covers the burst of files that follows it. */
@@ -74,7 +77,7 @@ export async function stagingNameFor(
 ): Promise<string> {
 	const digest = await crypto.subtle.digest(
 		'SHA-256',
-		bytes.slice().buffer as ArrayBuffer,
+		bytes as unknown as BufferSource,
 	);
 	const hash = [...new Uint8Array(digest).slice(0, 16)]
 		.map((byte) => byte.toString(16).padStart(2, '0'))
@@ -108,10 +111,17 @@ export function createNativeEngine(
 	const cliPath = options.cliPath ?? resolveCliPath();
 	const gety = options.gety ??
 		((args: string[]) => runGety(cliPath, args));
-	const stagingDir = expandHome(options.stagingDir);
+	const stagingDir = expandHome(options.stagingDir, options.homeDir);
 	const readRows = options.readRows ??
 		((sourceId: string, names: string[]) =>
-			readNativeRows(sourceId, names, pickDatabase(getyDatabasePath())));
+			readNativeRows(
+				sourceId,
+				names,
+				pickDatabase(getyDatabasePath({
+					homeDir: options.homeDir,
+					dataDir: options.dataDir,
+				})),
+			));
 	const sleep = options.sleep ??
 		((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
 	let sourceId: string | null = null;
@@ -423,10 +433,14 @@ async function removeQuietly(path: string): Promise<void> {
 }
 
 /** Expand `~` once, so the staging path can travel through config unchanged. */
-export function expandHome(path: string): string {
+export function expandHome(
+	path: string,
+	home = Deno.env.get('HOME') ?? '',
+): string {
 	if (!path.startsWith('~')) return path;
-	const home = Deno.env.get('HOME') ?? '';
-	return `${home}${path.slice(1)}`;
+	const resolvedHome = (home ?? '').trim().replace(/[\\/]+$/, '') ||
+		Deno.env.get('HOME') || Deno.env.get('USERPROFILE') || '';
+	return `${resolvedHome}${path.slice(1)}`;
 }
 
 /** Extra grace after the engine wait before an unreferenced copy is abandoned. */
@@ -442,6 +456,8 @@ export const STAGING_MAX_AGE_MS = stagingSweepMaxAgeMs(10_000);
 
 export type SweepExistingStagingOptions = {
 	stagingDir: string;
+	/** Host-resolved home directory (fallback: HOME env). */
+	homeDir?: string;
 	/** `native_wait_seconds` converted to milliseconds. */
 	waitMs: number;
 	/** Names of staged copies still referenced by state records. */
@@ -461,7 +477,7 @@ export type SweepExistingStagingOptions = {
 export async function sweepExistingStaging(
 	options: SweepExistingStagingOptions,
 ): Promise<number> {
-	const stagingDir = expandHome(options.stagingDir);
+	const stagingDir = expandHome(options.stagingDir, options.homeDir);
 	const info = await Deno.stat(stagingDir).catch((error) => {
 		if (error instanceof Deno.errors.NotFound) return null;
 		throw error;

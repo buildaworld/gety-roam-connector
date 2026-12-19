@@ -64,6 +64,7 @@ export function createRoamClient(options: RoamClientOptions): RoamClient {
 				{ method: 'POST', headers, body: JSON.stringify(body) },
 				transport,
 				route,
+				options.signal,
 			),
 		);
 		if (container == null || !('result' in container)) {

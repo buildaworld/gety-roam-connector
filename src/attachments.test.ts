@@ -2180,3 +2180,123 @@ Deno.test('poll entry staging sweep never creates a missing directory or calls g
 		await Deno.remove(base, { recursive: true }).catch(() => {});
 	}
 });
+
+Deno.test('chunked responses without content-length are capped while streaming', async () => {
+	let cancelled = false;
+	let pulls = 0;
+	const stream = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			pulls += 1;
+			if (pulls > 1000) {
+				controller.close();
+				return;
+			}
+			controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+		},
+		cancel() {
+			cancelled = true;
+		},
+	});
+	const result = await withFetch(
+		() =>
+			new Response(stream, {
+				status: 200,
+				headers: { 'content-type': 'application/octet-stream' },
+			}),
+		() => downloadAttachment(FIREBASE, new AbortController().signal, 10),
+	);
+	assertEquals('permanent' in result, true);
+	assertEquals((result as { permanent: boolean }).permanent, true);
+	assertEquals(
+		(result as { reason: string }).reason.includes('exceeds the fetch limit'),
+		true,
+	);
+	assertEquals(cancelled, true);
+});
+
+Deno.test('downloadAttachment rejects with AbortError when the caller cancels', async () => {
+	const controller = new AbortController();
+	controller.abort();
+	let abortError: unknown = null;
+	try {
+		await downloadAttachment(FIREBASE, controller.signal);
+	} catch (error) {
+		abortError = error;
+	}
+	assertEquals((abortError as { name?: string } | null)?.name, 'AbortError');
+});
+
+Deno.test('aborting downloads does not pollute failures or retryAfter', async () => {
+	const controller = new AbortController();
+	const page = pageOf('p1', 'Page', [`![](${FIREBASE})`]);
+	const refs = refsOf(page);
+	const state = createInitialState();
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'images',
+	});
+	const frames: unknown[] = [];
+	await withFetch(
+		() => {
+			controller.abort();
+			return Promise.reject(new DOMException('Aborted', 'AbortError'));
+		},
+		async () => {
+			for await (
+				const frame of pollAttachments(state, inputs, refs, {
+					graph: 'g',
+					signal: controller.signal,
+					pageTitles: new Map(),
+					pageUpdatedAt: new Map(),
+					openTarget: 'desktop',
+					native: dummyNative(),
+				}, false)
+			) {
+				frames.push(frame);
+			}
+		},
+	);
+	assertEquals(frames.length, 0);
+	assertEquals(Object.keys(state.attachments), []);
+	assertEquals(state.attachment_docs, []);
+});
+
+Deno.test('authoritative attachment removal respects enable_deletes=false', async () => {
+	const id = attachmentDocId('p1', FIREBASE);
+	const state = stateWith({
+		[id]: {
+			pageUid: 'p1',
+			url: FIREBASE,
+			docId: id,
+			fingerprint: 'x',
+			emitted: true,
+			kind: 'image',
+			linkVersion: LINK_VERSION,
+		},
+	}, [id]);
+	const inputs = syncInputs({
+		graph: 'g',
+		api_token: 't',
+		extract_attachments: true,
+		ocr_mode: 'off',
+		enable_deletes: false,
+	});
+	let framesWithUpdates = 0;
+	for await (
+		const frame of pollAttachments(state, inputs, [], {
+			graph: 'g',
+			signal: new AbortController().signal,
+			pageTitles: new Map(),
+			pageUpdatedAt: new Map(),
+			openTarget: 'desktop',
+			native: dummyNative(),
+		}, true)
+	) {
+		if (frame.updates.length > 0) framesWithUpdates += 1;
+	}
+	assertEquals(framesWithUpdates, 0);
+	assertEquals(state.attachments[id]?.emitted, true);
+	assertEquals(state.attachment_docs, [id]);
+});

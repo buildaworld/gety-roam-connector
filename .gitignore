@@ -32,6 +32,5 @@ Thumbs.db
 *.tmp
 *.swp
 *~
-# Local development helpers and release output
-/dev/
+# Release output
 /release/

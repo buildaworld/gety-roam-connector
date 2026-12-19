@@ -18,30 +18,42 @@ export default class RoamConnector extends Connector<
 	RoamState
 > {
 	async *poll(): AsyncGenerator<PollResult, void, unknown> {
-		const inputs = syncInputs(this.config);
-		const { graph, apiToken } = requireCredentials(this.config);
+		if (this.signal.aborted) return;
+		try {
+			const inputs = syncInputs(this.config);
+			const { graph, apiToken } = requireCredentials(this.config);
 
-		const { state, probeNewPages } = resolveState(this.lastState, inputs);
-		const client = createRoamClient({
-			graph,
-			apiToken,
-			// Same object as `state.capabilities`: the client records what the
-			// graph accepted on it, and the state persists that in place.
-			capabilities: state.capabilities,
-		});
+			const { state, probeNewPages } = resolveState(this.lastState, inputs);
+			const client = createRoamClient({
+				graph,
+				apiToken,
+				// Same object as `state.capabilities`: the client records what the
+				// graph accepted on it, and the state persists that in place.
+				capabilities: state.capabilities,
+				signal: this.signal,
+			});
 
-		// One cheap query learns which attributes the graph serves, instead of
-		// discovering it again on every poll through failed reads.
-		await client.probe();
+			// One cheap query learns which attributes the graph serves, instead of
+			// discovering it again on every poll through failed reads.
+			await client.probe();
+			if (this.signal.aborted) return;
 
-		yield* syncGraph({
-			client,
-			inputs,
-			graph,
-			signal: this.signal,
-			state,
-			probeNewPages,
-		});
+			yield* syncGraph({
+				client,
+				inputs,
+				graph,
+				signal: this.signal,
+				state,
+				probeNewPages,
+				homeDir: this.homeDir,
+				dataDir: this.dataDir,
+			});
+		} catch (error) {
+			// Cooperative cancel: the host turns signal.aborted into Cancelled;
+			// rethrowing would make it look like a connector failure.
+			if (this.signal.aborted) return;
+			throw error;
+		}
 	}
 }
 

@@ -89,8 +89,27 @@ var MAX_RETRY_AFTER_MS = 3e4;
 function isRetryableStatus(status) {
   return status === 408 || status === 429 || status >= 500;
 }
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+function abortReason(signal) {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  if (typeof DOMException !== "undefined" && reason instanceof DOMException) {
+    return reason;
+  }
+  return new DOMException("Aborted", "AbortError");
 }
 function retryDelayMs(response, attempt) {
   const header = Number(response.headers.get("retry-after"));
@@ -114,23 +133,32 @@ async function readJson(route, response) {
     );
   }
 }
-async function fetchJsonWithRetry(url, init, fetcher, route) {
+async function fetchJsonWithRetry(url, init, fetcher, route, callerSignal) {
   let lastError;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    if (callerSignal?.aborted) throw abortReason(callerSignal);
+    const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const signal = callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
     try {
       const response = await fetcher(url, { ...init, signal });
+      if (callerSignal?.aborted) {
+        await response.body?.cancel().catch(() => {
+        });
+        throw abortReason(callerSignal);
+      }
       if (!response.ok) {
         if (isRetryableStatus(response.status) && attempt < MAX_ATTEMPTS) {
           await response.body?.cancel().catch(() => {
           });
-          await sleep(retryDelayMs(response, attempt));
+          await sleep(retryDelayMs(response, attempt), callerSignal);
+          if (callerSignal?.aborted) throw abortReason(callerSignal);
           continue;
         }
         throw await describeHttpError(route, response);
       }
       return await readJson(route, response);
     } catch (error) {
+      if (callerSignal?.aborted) throw abortReason(callerSignal);
       if (error instanceof ApiError) {
         throw error;
       }
@@ -138,9 +166,10 @@ async function fetchJsonWithRetry(url, init, fetcher, route) {
       if (attempt === MAX_ATTEMPTS) {
         break;
       }
-      await sleep(Math.min(1e3 * 2 ** attempt, MAX_BACKOFF_MS));
+      await sleep(Math.min(1e3 * 2 ** attempt, MAX_BACKOFF_MS), callerSignal);
     }
   }
+  if (callerSignal?.aborted) throw abortReason(callerSignal);
   const message = lastError instanceof Error ? lastError.message : String(lastError);
   throw new Error(
     `Roam Backend API ${route} is unreachable after ${MAX_ATTEMPTS} attempts: ${message}`
@@ -547,7 +576,8 @@ function createRoamClient(options) {
         `${base}/${route}`,
         { method: "POST", headers, body: JSON.stringify(body) },
         transport,
-        route
+        route,
+        options.signal
       )
     );
     if (container == null || !("result" in container)) {
@@ -1020,7 +1050,7 @@ function namespaceOf(title) {
 
 // src/docs.ts
 var MAX_PAGE_CONTENT_BYTES = 4 * 1024 * 1024;
-var PAGE_DOC_VERSION = 4;
+var PAGE_DOC_VERSION = 5;
 var MAX_BLOCK_UIDS_BYTES = 16 * 1024;
 function pageHashInput(content) {
   return `v${PAGE_DOC_VERSION}:${content}`;
@@ -1218,7 +1248,7 @@ var INDENTS = Array.from(
   (_, level) => " ".repeat(level * INDENT_WIDTH)
 );
 var TASK_PATTERN = /^\{\{\[\[(TODO|DONE)\]\]\}\}\s*/i;
-var STYLE_MACRO_PATTERN = /(^|\s)#(?:\.|\w+-)[\w/-]+/g;
+var STYLE_MACRO_PATTERN = /(^|\s)#(?:\.|(?:r?c|bc|bg|text)-|hover:)[\w/-]+/gi;
 var BLOCK_REF_PATTERN = /\(\(([A-Za-z0-9_-]{4,})\)\)/g;
 var HIGHLIGHT_PATTERN = /\^\^([^^]+)\^\^/g;
 var SMARTBLOCK_PATTERN = /\{\{([^{}:]+):42SmartBlock:[^{}]*\}\}/g;
@@ -1462,6 +1492,28 @@ import { del as del2, upsert } from "@gety-ai/connector-sdk";
 
 // src/native/db.ts
 var DATABASE_DIR_RELATIVE = "Library/Application Support/ai.gety/data/database";
+var DATA_DIR_DATABASE_RELATIVE = "../../../../database";
+var LEGACY_DATA_DIR_DATABASE_RELATIVE = "../../../database";
+function resolveRelativePath(base, relative) {
+  const windows = /^[A-Za-z]:[\\/]/.test(base) || base.includes("\\") && !base.includes("/");
+  const separator = windows ? "\\" : "/";
+  const tokens = base.trim().split(/[\\/]+/);
+  let drive = "";
+  if (windows && /^[A-Za-z]:$/.test(tokens[0] ?? "")) {
+    drive = tokens.shift() ?? "";
+  }
+  const parts = tokens.filter((part) => part !== "" && part !== ".");
+  for (const segment of relative.split(/[\\/]+/)) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (parts.length > 0) parts.pop();
+    } else {
+      parts.push(segment);
+    }
+  }
+  if (windows) return `${drive}${separator}${parts.join(separator)}`;
+  return `${base.trim().startsWith("/") ? "/" : ""}${parts.join(separator)}`;
+}
 var NATIVE_REQUIRED_COLUMNS = [
   "title",
   "extraction_status",
@@ -1480,8 +1532,35 @@ function isMissingTableError(error) {
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error);
 }
-function getyDatabasePath(home = Deno.env.get("HOME") ?? "") {
-  return `${home}/${DATABASE_DIR_RELATIVE}`;
+function getyDatabasePath(homeOrOptions = Deno.env.get("HOME") ?? "", dataDir = "") {
+  const home = typeof homeOrOptions === "string" ? homeOrOptions : homeOrOptions.homeDir ?? "";
+  const connectorDataDir = typeof homeOrOptions === "string" ? dataDir : homeOrOptions.dataDir ?? "";
+  const fallbackHome = (home || Deno.env.get("HOME") || Deno.env.get("USERPROFILE") || "").trim().replace(/[\\/]+$/, "");
+  if (connectorDataDir.trim() !== "") {
+    const primary = resolveRelativePath(
+      connectorDataDir,
+      DATA_DIR_DATABASE_RELATIVE
+    );
+    const legacyLayout = resolveRelativePath(
+      connectorDataDir,
+      LEGACY_DATA_DIR_DATABASE_RELATIVE
+    );
+    const candidates = [primary, legacyLayout];
+    if (fallbackHome !== "") {
+      candidates.push(`${fallbackHome}/${DATABASE_DIR_RELATIVE}`);
+    }
+    for (const candidate of candidates) {
+      try {
+        if (Deno.statSync(candidate).isDirectory) return candidate;
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound) && !(error instanceof Deno.errors.PermissionDenied)) {
+          throw error;
+        }
+      }
+    }
+    return primary;
+  }
+  return fallbackHome === "" ? "" : `${fallbackHome}/${DATABASE_DIR_RELATIVE}`;
 }
 function pickDatabase(datasetDir) {
   const standard = `${datasetDir}/gety_data_v1.db`;
@@ -1520,7 +1599,7 @@ function pickDatabase(datasetDir) {
   return newest.path;
 }
 async function runSqliteOnce(dbPath, sql) {
-  const command = new Deno.Command("/usr/bin/sqlite3", {
+  const command = new Deno.Command("sqlite3", {
     args: ["-readonly", "-json", "-cmd", ".timeout 5000", dbPath],
     stdin: "piped",
     stdout: "piped",
@@ -1678,10 +1757,10 @@ async function listIndexedAttachmentDocIds(connectorId, scope, _dbPath, run = (s
   }
   return [...ids].sort();
 }
-function createCleanupDatabase() {
+function createCleanupDatabase(options = {}) {
   return {
     findConnectorIds(graph) {
-      const dbPath = pickDatabase(getyDatabasePath());
+      const dbPath = pickDatabase(getyDatabasePath(options));
       return findRoamConnectorIds(
         graph,
         dbPath,
@@ -1689,7 +1768,7 @@ function createCleanupDatabase() {
       );
     },
     listAttachmentDocIds(connectorId, scope) {
-      const dbPath = pickDatabase(getyDatabasePath());
+      const dbPath = pickDatabase(getyDatabasePath(options));
       return listIndexedAttachmentDocIds(
         connectorId,
         scope,
@@ -1760,7 +1839,7 @@ var POLL_DEBOUNCE_MS = 1e3;
 async function stagingNameFor(bytes, originalName) {
   const digest = await crypto.subtle.digest(
     "SHA-256",
-    bytes.slice().buffer
+    bytes
   );
   const hash = [...new Uint8Array(digest).slice(0, 16)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   return `${hash}${extensionOf2(originalName)}`;
@@ -1782,8 +1861,15 @@ function shortPathTag(path) {
 function createNativeEngine(options) {
   const cliPath = options.cliPath ?? resolveCliPath();
   const gety = options.gety ?? ((args) => runGety(cliPath, args));
-  const stagingDir = expandHome(options.stagingDir);
-  const readRows = options.readRows ?? ((sourceId2, names) => readNativeRows(sourceId2, names, pickDatabase(getyDatabasePath())));
+  const stagingDir = expandHome(options.stagingDir, options.homeDir);
+  const readRows = options.readRows ?? ((sourceId2, names) => readNativeRows(
+    sourceId2,
+    names,
+    pickDatabase(getyDatabasePath({
+      homeDir: options.homeDir,
+      dataDir: options.dataDir
+    }))
+  ));
   const sleep2 = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   let sourceId = null;
   let ensurePromise = null;
@@ -2013,10 +2099,10 @@ async function removeQuietly(path) {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
 }
-function expandHome(path) {
+function expandHome(path, home = Deno.env.get("HOME") ?? "") {
   if (!path.startsWith("~")) return path;
-  const home = Deno.env.get("HOME") ?? "";
-  return `${home}${path.slice(1)}`;
+  const resolvedHome = (home ?? "").trim().replace(/[\\/]+$/, "") || Deno.env.get("HOME") || Deno.env.get("USERPROFILE") || "";
+  return `${resolvedHome}${path.slice(1)}`;
 }
 var STAGING_SWEEP_GRACE_MS = 60 * 1e3;
 function stagingSweepMaxAgeMs(waitMs) {
@@ -2024,7 +2110,7 @@ function stagingSweepMaxAgeMs(waitMs) {
 }
 var STAGING_MAX_AGE_MS = stagingSweepMaxAgeMs(1e4);
 async function sweepExistingStaging(options) {
-  const stagingDir = expandHome(options.stagingDir);
+  const stagingDir = expandHome(options.stagingDir, options.homeDir);
   const info = await Deno.stat(stagingDir).catch((error) => {
     if (error instanceof Deno.errors.NotFound) return null;
     throw error;
@@ -2145,6 +2231,171 @@ function meaningfulShare(raw) {
 function medianOf(values) {
   const sorted = [...values].sort((left, right) => left - right);
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
+}
+
+// src/attachments/fetch.ts
+var MAX_DOWNLOAD_BYTES = 12 * 1024 * 1024;
+var DEFAULT_MAX_BYTES = MAX_DOWNLOAD_BYTES;
+var DOWNLOAD_TIMEOUT_MS = 6e4;
+var BodyTooLargeError = class extends Error {
+};
+function abortReason2(signal) {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  if (typeof DOMException !== "undefined" && reason instanceof DOMException) {
+    return reason;
+  }
+  return new DOMException("Aborted", "AbortError");
+}
+function isAbortError(error) {
+  return typeof error === "object" && error !== null && error.name === "AbortError";
+}
+var DOWNLOAD_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+  "Accept": "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5"
+};
+async function probeAttachment(url, signal) {
+  if (signal.aborted) return null;
+  try {
+    const response = await fetch(url, {
+      method: "HEAD",
+      signal: AbortSignal.any([
+        signal,
+        AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
+      ])
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {
+      });
+      return null;
+    }
+    await response.body?.cancel().catch(() => {
+    });
+    return validatorOf(response);
+  } catch {
+    return null;
+  }
+}
+function validatorOf(response) {
+  return [
+    response.headers.get("etag") ?? "",
+    response.headers.get("last-modified") ?? "",
+    response.headers.get("content-length") ?? ""
+  ].join("|");
+}
+function isConnectFailure(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  return /tls|handshake|connect|connection reset|connection refused|broken pipe|ECONNRESET/i.test(message);
+}
+async function fetchOnce(url, init, signal) {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (signal.aborted || !isConnectFailure(error)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    if (signal.aborted) throw abortReason2(signal);
+    return await fetch(url, init);
+  }
+}
+async function readBodyLimited(response, maxBytes) {
+  const body = response.body;
+  if (body == null) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value == null || value.byteLength === 0) continue;
+      if (total + value.byteLength > maxBytes) {
+        await reader.cancel().catch(() => {
+        });
+        throw new BodyTooLargeError();
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+    }
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+async function downloadAttachment(url, signal, maxBytes = DEFAULT_MAX_BYTES) {
+  if (signal.aborted) throw abortReason2(signal);
+  const requestSignal = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
+  ]);
+  let response;
+  try {
+    response = await fetchOnce(
+      url,
+      { headers: DOWNLOAD_HEADERS, signal: requestSignal },
+      requestSignal
+    );
+  } catch (error) {
+    if (signal.aborted) throw abortReason2(signal);
+    return { permanent: false, reason: `download failed: ${messageOf2(error)}` };
+  }
+  if (signal.aborted) {
+    await response.body?.cancel().catch(() => {
+    });
+    throw abortReason2(signal);
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {
+    });
+    const permanent = response.status === 404 || response.status === 410;
+    return { permanent, reason: `HTTP ${response.status}` };
+  }
+  const declared = Number(response.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {
+    });
+    return {
+      permanent: true,
+      reason: `${Math.round(declared / 1048576)} MB exceeds the fetch limit`
+    };
+  }
+  const mimeType = response.headers.get("content-type")?.split(";")[0]?.trim() ?? "";
+  let bytes;
+  try {
+    bytes = await readBodyLimited(response, maxBytes);
+  } catch (error) {
+    if (signal.aborted) throw abortReason2(signal);
+    if (error instanceof BodyTooLargeError) {
+      return { permanent: true, reason: "exceeds the fetch limit" };
+    }
+    return { permanent: false, reason: `read failed: ${messageOf2(error)}` };
+  }
+  if (signal.aborted) throw abortReason2(signal);
+  if (looksLikeHtml(bytes, mimeType)) {
+    return {
+      permanent: true,
+      reason: "server returned a web page instead of the file"
+    };
+  }
+  return { bytes, fingerprint: validatorOf(response), mimeType };
+}
+function looksLikeHtml(bytes, mimeType) {
+  if (mimeType === "text/html" || mimeType === "application/xhtml+xml") {
+    return true;
+  }
+  const head = new TextDecoder("utf-8").decode(bytes.subarray(0, 512)).trimStart().toLowerCase();
+  return head.startsWith("<!doctype html") || head.startsWith("<html") || head.startsWith("<?xml") && head.includes("<html");
+}
+function messageOf2(error) {
+  return error instanceof Error ? error.message : String(error);
 }
 
 // src/attachments/staging-name.ts
@@ -2272,7 +2523,7 @@ async function extractAttachment(ref, downloaded, settings, signal) {
   if (!type.readable) return unreadable(type.extension, kind);
   const name = withStagingExtension(ref.name, type.extension);
   try {
-    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    if (signal.aborted) throw abortReason2(signal);
     const result = await engine.extract({ name, bytes: downloaded.bytes });
     const verdict = settled(result, kind);
     if (verdict != null) return verdict;
@@ -2281,6 +2532,7 @@ async function extractAttachment(ref, downloaded, settings, signal) {
       stagedName: await stagingNameFor(downloaded.bytes, name)
     };
   } catch (error) {
+    if (signal.aborted) throw abortReason2(signal);
     if (error instanceof SchemaDriftError) throw error;
     return engineFailure(error, kind);
   }
@@ -2303,11 +2555,12 @@ async function extractStagedAttachment(ref, stagedName, settings, signal) {
   const engine = settings.native;
   if (engine == null) return noEngine(kind);
   try {
-    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    if (signal.aborted) throw abortReason2(signal);
     const result = await engine.extractStaged(stagedName);
     if (result == null) return null;
     return settled(result, kind) ?? { ...notIndexed(kind), stagedName };
   } catch (error) {
+    if (signal.aborted) throw abortReason2(signal);
     if (error instanceof SchemaDriftError) throw error;
     return engineFailure(error, kind);
   }
@@ -2393,14 +2646,14 @@ function notIndexed(kind) {
 function engineFailure(error, kind) {
   return {
     ok: false,
-    reason: `engine: ${messageOf2(error)}`,
+    reason: `engine: ${messageOf3(error)}`,
     permanent: false,
     needsOcr: true,
     retryAfterMs: ENGINE_RETRY_MS,
     ...kind == null ? {} : { kind }
   };
 }
-function messageOf2(error) {
+function messageOf3(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -2475,7 +2728,7 @@ function canRunSqlite() {
   try {
     return Deno.permissions.querySync({
       name: "run",
-      command: "/usr/bin/sqlite3"
+      command: "sqlite3"
     }).state === "granted";
   } catch {
     return true;
@@ -2507,7 +2760,10 @@ async function* reconcileAttachments(state, inputs, client, context = {}) {
   }
   const scope = deleteAll ? "all" : "image";
   const graph = (context.graph ?? "").trim();
-  const database = context.database ?? (canRunSqlite() ? createCleanupDatabase() : null);
+  const database = context.database ?? (canRunSqlite() ? createCleanupDatabase({
+    homeDir: context.homeDir,
+    dataDir: context.dataDir
+  }) : null);
   if (database != null && graph !== "") {
     try {
       const connectorIds = await database.findConnectorIds(graph);
@@ -2540,115 +2796,6 @@ async function* reconcileAttachments(state, inputs, client, context = {}) {
   if (targetIds.length === 0 && changedState) {
     yield { updates: [], state: structuredClone(state) };
   }
-}
-
-// src/attachments/fetch.ts
-var MAX_DOWNLOAD_BYTES = 12 * 1024 * 1024;
-var DEFAULT_MAX_BYTES = MAX_DOWNLOAD_BYTES;
-var DOWNLOAD_TIMEOUT_MS = 6e4;
-var DOWNLOAD_HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-  "Accept": "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5"
-};
-async function probeAttachment(url, signal) {
-  try {
-    const response = await fetch(url, {
-      method: "HEAD",
-      signal: AbortSignal.any([
-        signal,
-        AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
-      ])
-    });
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {
-      });
-      return null;
-    }
-    await response.body?.cancel().catch(() => {
-    });
-    return validatorOf(response);
-  } catch {
-    return null;
-  }
-}
-function validatorOf(response) {
-  return [
-    response.headers.get("etag") ?? "",
-    response.headers.get("last-modified") ?? "",
-    response.headers.get("content-length") ?? ""
-  ].join("|");
-}
-function isConnectFailure(error) {
-  const message = error instanceof Error ? error.message : String(error);
-  return /tls|handshake|connect|connection reset|connection refused|broken pipe|ECONNRESET/i.test(message);
-}
-async function fetchOnce(url, init, signal) {
-  try {
-    return await fetch(url, init);
-  } catch (error) {
-    if (signal.aborted || !isConnectFailure(error)) throw error;
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    if (signal.aborted) throw error;
-    return await fetch(url, init);
-  }
-}
-async function downloadAttachment(url, signal, maxBytes = DEFAULT_MAX_BYTES) {
-  const requestSignal = AbortSignal.any([
-    signal,
-    AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
-  ]);
-  let response;
-  try {
-    response = await fetchOnce(
-      url,
-      { headers: DOWNLOAD_HEADERS, signal: requestSignal },
-      requestSignal
-    );
-  } catch (error) {
-    return { permanent: false, reason: `download failed: ${messageOf3(error)}` };
-  }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {
-    });
-    const permanent = response.status === 404 || response.status === 410;
-    return { permanent, reason: `HTTP ${response.status}` };
-  }
-  const declared = Number(response.headers.get("content-length") ?? "0");
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => {
-    });
-    return {
-      permanent: true,
-      reason: `${Math.round(declared / 1048576)} MB exceeds the fetch limit`
-    };
-  }
-  const mimeType = response.headers.get("content-type")?.split(";")[0]?.trim() ?? "";
-  let bytes;
-  try {
-    bytes = new Uint8Array(await response.arrayBuffer());
-  } catch (error) {
-    return { permanent: false, reason: `read failed: ${messageOf3(error)}` };
-  }
-  if (bytes.length > maxBytes) {
-    return { permanent: true, reason: "exceeds the fetch limit" };
-  }
-  if (looksLikeHtml(bytes, mimeType)) {
-    return {
-      permanent: true,
-      reason: "server returned a web page instead of the file"
-    };
-  }
-  return { bytes, fingerprint: validatorOf(response), mimeType };
-}
-function looksLikeHtml(bytes, mimeType) {
-  if (mimeType === "text/html" || mimeType === "application/xhtml+xml") {
-    return true;
-  }
-  const head = new TextDecoder("utf-8").decode(bytes.subarray(0, 512)).trimStart().toLowerCase();
-  return head.startsWith("<!doctype html") || head.startsWith("<html") || head.startsWith("<?xml") && head.includes("<html");
-}
-function messageOf3(error) {
-  return error instanceof Error ? error.message : String(error);
 }
 
 // src/attachments/plan.ts
@@ -2745,11 +2892,16 @@ function nativeEngineFor(inputs, context, reserved) {
   if (inputs.ocr_mode === "off") {
     return void 0;
   }
-  const stagingDir = requireWritableStaging(inputs.staging_path);
+  const stagingDir = requireWritableStaging(
+    inputs.staging_path,
+    context.homeDir
+  );
   return createNativeEngine({
     stagingDir,
     waitMs: inputs.native_wait_seconds * 1e3,
     signal: context.signal,
+    homeDir: context.homeDir,
+    dataDir: context.dataDir,
     reserved
   });
 }
@@ -2761,7 +2913,7 @@ function reservedStagedNames(state) {
   return names;
 }
 function requireWritableStaging(path, home = Deno.env.get("HOME") ?? "") {
-  const dir = path.startsWith("~") ? `${home}${path.slice(1)}` : path;
+  const dir = expandHome(path, home);
   try {
     Deno.mkdirSync(dir, { recursive: true });
   } catch (error) {
@@ -2797,6 +2949,7 @@ async function sweepStagingAtEntry(state, inputs, context) {
   try {
     await sweepExistingStaging({
       stagingDir: inputs.staging_path,
+      homeDir: context.homeDir,
       waitMs: inputs.native_wait_seconds * 1e3,
       reserved: reservedStagedNames(state),
       gety: injected?.gety
@@ -2809,12 +2962,16 @@ async function sweepStagingAtEntry(state, inputs, context) {
   }
 }
 async function* pollAttachments(state, inputs, attachmentRefs, context, authoritative) {
+  if (context.signal.aborted) return;
   yield* reconcileAttachments(state, inputs, context.client, {
     graph: context.graph,
+    homeDir: context.homeDir,
+    dataDir: context.dataDir,
     database: context.cleanupDatabase
   });
+  if (context.signal.aborted) return;
   await sweepStagingAtEntry(state, inputs, context);
-  if (!inputs.extract_attachments) {
+  if (context.signal.aborted || !inputs.extract_attachments) {
     return;
   }
   const settings = engineSettingsFrom(
@@ -2848,8 +3005,11 @@ async function* pollAttachments(state, inputs, attachmentRefs, context, authorit
   });
   const validators = /* @__PURE__ */ new Map();
   await runLimited(toProbe, PROBE_CONCURRENCY, async (url) => {
-    validators.set(url, await probeAttachment(url, context.signal));
+    if (context.signal.aborted) return;
+    const validator = await probeAttachment(url, context.signal);
+    if (!context.signal.aborted) validators.set(url, validator);
   });
+  if (context.signal.aborted) return;
   const plan = planAttachments(refs, state, {
     enabled: true,
     validators,
@@ -2873,10 +3033,22 @@ async function* pollAttachments(state, inputs, attachmentRefs, context, authorit
   let pending = 0;
   let deferred = 0;
   for (let start = 0; start < batch.length; start += concurrency) {
+    if (context.signal.aborted) return;
     const chunk = batch.slice(start, start + concurrency);
-    const results = await Promise.all(
-      chunk.map((ref) => extractOne(ref, state, settings, context, maxBytes))
-    );
+    let results;
+    try {
+      results = await Promise.all(
+        chunk.map((ref) => extractOne(ref, state, settings, context, maxBytes))
+      );
+    } catch (error) {
+      if (context.signal.aborted || isAbortError(error)) return;
+      throw error;
+    }
+    if (context.signal.aborted || results.some(
+      (result) => result.aborted === true
+    )) {
+      return;
+    }
     const upserts = [];
     for (const result of results) {
       if (result.ok) {
@@ -2893,8 +3065,9 @@ async function* pollAttachments(state, inputs, attachmentRefs, context, authorit
     refreshAttachmentDocs(state);
     yield { updates: upserts, state: structuredClone(state) };
   }
-  const removed = plan.removedIds.map((id) => del2(id));
-  for (const id of plan.removedIds) {
+  const removedIds = inputs.enable_deletes ? plan.removedIds : [];
+  const removed = removedIds.map((id) => del2(id));
+  for (const id of removedIds) {
     delete state.attachments[id];
   }
   refreshAttachmentDocs(state);
@@ -2911,6 +3084,35 @@ function backoff(previous, minimumMs) {
   return cooldownFor(previous?.failures ?? 0, minimumMs ?? 0);
 }
 async function extractOne(ref, state, settings, context, maxBytes) {
+  if (context.signal.aborted) {
+    return { ok: false, deferred: false, aborted: true };
+  }
+  const docId = attachmentDocId(ref.pageUid, ref.url);
+  const hadRecord = Object.prototype.hasOwnProperty.call(
+    state.attachments,
+    docId
+  );
+  const previousRecord = state.attachments[docId];
+  const aborted = () => {
+    if (hadRecord) state.attachments[docId] = previousRecord;
+    else delete state.attachments[docId];
+    return { ok: false, deferred: false, aborted: true };
+  };
+  try {
+    const result = await extractOneInner(
+      ref,
+      state,
+      settings,
+      context,
+      maxBytes
+    );
+    return context.signal.aborted ? aborted() : result;
+  } catch (error) {
+    if (context.signal.aborted || isAbortError(error)) return aborted();
+    throw error;
+  }
+}
+async function extractOneInner(ref, state, settings, context, maxBytes) {
   const docId = attachmentDocId(ref.pageUid, ref.url);
   const previous = state.attachments[docId];
   const stagedName = previous?.stagedName ?? "";
@@ -3094,6 +3296,11 @@ var PAGE_CHUNK_SIZE = 150;
 var YIELD_BATCH_SIZE = 100;
 var EDIT_PROBE_LIMIT = 100;
 var MAX_REFRESH_PER_POLL = 20;
+function isIndexablePage(page, includeDailyNotes) {
+  if (!includeDailyNotes && isDailyNoteUid(page.uid)) return false;
+  if (page.blocks.length === 0 && isStyleRefTitle(page.title)) return false;
+  return true;
+}
 async function buildPagePlan(pages, options) {
   const snapshot = {};
   const titles = {};
@@ -3116,10 +3323,10 @@ async function buildPagePlan(pages, options) {
   }
   const titleByUid = new Map(pages.map((page) => [page.uid, page.title]));
   for (const page of pages) {
-    if (!options.includeDailyNotes && isDailyNoteUid(page.uid)) {
-      continue;
+    if (options.signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
     }
-    if (page.blocks.length === 0 && isStyleRefTitle(page.title)) {
+    if (!isIndexablePage(page, options.includeDailyNotes)) {
       continue;
     }
     seen.push(page.uid);
@@ -3170,6 +3377,7 @@ async function buildPagePlan(pages, options) {
   };
 }
 async function* syncGraph(context) {
+  if (context.signal.aborted) return;
   if (context.probeNewPages && context.client.capabilities.created !== false) {
     yield* probeNewPages(context);
     return;
@@ -3200,7 +3408,7 @@ function indexOf(state) {
   return { page_refs: state.page_refs, backlinks: state.backlinks };
 }
 async function* readAllPages(context) {
-  const { state, inputs, graph, client } = context;
+  const { state, inputs, graph, client, signal } = context;
   state.seen = [];
   const namespace = namespaceForQuery(inputs.namespace);
   const uids = await client.listPageUids({
@@ -3209,14 +3417,17 @@ async function* readAllPages(context) {
   });
   const pages = [];
   for (let start = 0; start < uids.length; start += PAGE_CHUNK_SIZE) {
+    if (signal.aborted) return;
     const chunk = uids.slice(start, start + PAGE_CHUNK_SIZE);
     const read = await client.listPages({
       limit: chunk.length,
       namespace,
       uids: chunk
     });
+    if (signal.aborted) return;
     pages.push(...read);
   }
+  if (signal.aborted) return;
   const plan = await buildPagePlan(pages, {
     snapshot: state.snapshot,
     watermark: state.created_watermark,
@@ -3225,7 +3436,8 @@ async function* readAllPages(context) {
     openTarget: inputs.open_target,
     knownTitles: state.titles,
     editedWatermark: state.edited_watermark,
-    rebuildBacklinks: true
+    rebuildBacklinks: true,
+    signal
   });
   state.snapshot = mergeSnapshots(state.snapshot, plan.snapshot);
   state.page_refs = plan.backlinks.page_refs;
@@ -3242,6 +3454,7 @@ async function* readAllPages(context) {
   state.edited_watermark = plan.editedWatermark;
   state.titles = plan.titles;
   state.refresh_uids = [];
+  if (signal.aborted) return;
   yield* emitUpdates(plan.updates);
   yield { updates: [], state: { ...state } };
   if (uids.length >= PAGE_READ_LIMIT) {
@@ -3252,7 +3465,7 @@ async function* readAllPages(context) {
   yield* finishWalk(context, pages, plan.changed);
 }
 async function* probeNewPages(context) {
-  const { state, inputs, graph, client, signal } = context;
+  const { state, inputs, graph, client, signal, homeDir, dataDir } = context;
   const previous = state.created_watermark;
   const namespace = namespaceForQuery(inputs.namespace);
   const window = { limit: NEW_PAGE_READ_LIMIT, namespace };
@@ -3267,6 +3480,7 @@ async function* probeNewPages(context) {
     }
     pages = await client.listPages(window);
   }
+  if (signal.aborted) return;
   const byUid = /* @__PURE__ */ new Map();
   const fresh = pages.filter(
     (page) => previous == null || page.createdAtMs == null || page.createdAtMs > previous
@@ -3317,6 +3531,7 @@ async function* probeNewPages(context) {
     yield* readAllPages(context);
     return;
   }
+  if (signal.aborted) return;
   const plan = await buildPagePlan([...byUid.values()], {
     snapshot: state.snapshot,
     watermark: state.created_watermark,
@@ -3327,7 +3542,8 @@ async function* probeNewPages(context) {
     editedWatermark: state.edited_watermark,
     // A short poll only read a few pages, so its edges are merged into the
     // ones learned before instead of replacing them.
-    backlinks: { page_refs: state.page_refs, backlinks: state.backlinks }
+    backlinks: { page_refs: state.page_refs, backlinks: state.backlinks },
+    signal
   });
   state.snapshot = mergeSnapshots(state.snapshot, plan.snapshot);
   state.page_refs = plan.backlinks.page_refs;
@@ -3344,25 +3560,34 @@ async function* probeNewPages(context) {
   state.titles = { ...state.titles, ...plan.titles };
   state.seen = [];
   state.phase = "pages";
+  if (signal.aborted) return;
   yield* emitUpdates(plan.updates);
   yield { updates: [], state: { ...state } };
+  if (signal.aborted) return;
   const posted = [...byUid.values()];
+  const eligiblePosted = posted.filter(
+    (page) => isIndexablePage(page, inputs.include_daily_notes)
+  );
   yield* pollAttachments(
     state,
     inputs,
-    posted.flatMap((page) => collectAttachments(page)),
+    eligiblePosted.flatMap((page) => collectAttachments(page)),
     {
       graph,
       signal,
+      homeDir,
+      dataDir,
       // Titles from the whole graph, not just this poll: a retried record
       // belongs to a page that was not read, and its lineage header must
       // still name that page.
       pageTitles: new Map([
         ...Object.entries(state.titles),
-        ...posted.map((page) => [page.uid, page.title])
+        ...eligiblePosted.map(
+          (page) => [page.uid, page.title]
+        )
       ]),
       pageUpdatedAt: new Map(
-        posted.map((page) => [page.uid, page.editedAtMs])
+        eligiblePosted.map((page) => [page.uid, page.editedAtMs])
       ),
       openTarget: inputs.open_target,
       // A page this poll read but did not change cannot have gained a file,
@@ -3400,9 +3625,10 @@ async function* settleDeletions(context) {
   yield { updates: deletions.map((uid) => del3(uid)), state: { ...state } };
 }
 async function* finishWalk(context, pages, changed) {
-  const { state, inputs, graph, signal, client } = context;
+  const { state, inputs, graph, signal, client, homeDir, dataDir } = context;
   const live = new Set(state.seen);
   const deletions = inputs.enable_deletes ? state.known.filter((uid) => !live.has(uid)).sort() : [];
+  if (signal.aborted) return;
   if (deletions.length > 0) {
     yield { updates: deletions.map((uid) => del3(uid)), state: { ...state } };
   }
@@ -3412,16 +3638,26 @@ async function* finishWalk(context, pages, changed) {
   }
   state.known = state.known.filter((uid) => !gone.has(uid)).sort();
   state.snapshot = pruneSnapshot(state.snapshot, [...live]);
-  const pageTitles = new Map(pages.map((page) => [page.uid, page.title]));
+  const eligiblePages = pages.filter(
+    (page) => isIndexablePage(page, inputs.include_daily_notes)
+  );
+  if (signal.aborted) return;
+  const pageTitles = new Map(
+    eligiblePages.map((page) => [page.uid, page.title])
+  );
   yield* pollAttachments(
     state,
     inputs,
-    pages.flatMap((page) => collectAttachments(page)),
+    eligiblePages.flatMap((page) => collectAttachments(page)),
     {
       graph,
       signal,
+      homeDir,
+      dataDir,
       pageTitles,
-      pageUpdatedAt: new Map(pages.map((page) => [page.uid, page.editedAtMs])),
+      pageUpdatedAt: new Map(
+        eligiblePages.map((page) => [page.uid, page.editedAtMs])
+      ),
       openTarget: inputs.open_target,
       changedPages: new Set(changed),
       client
@@ -3456,25 +3692,35 @@ async function* emitUpdates(updates) {
 // src/index.ts
 var RoamConnector = class extends Connector {
   async *poll() {
-    const inputs = syncInputs(this.config);
-    const { graph, apiToken } = requireCredentials(this.config);
-    const { state, probeNewPages: probeNewPages2 } = resolveState(this.lastState, inputs);
-    const client = createRoamClient({
-      graph,
-      apiToken,
-      // Same object as `state.capabilities`: the client records what the
-      // graph accepted on it, and the state persists that in place.
-      capabilities: state.capabilities
-    });
-    await client.probe();
-    yield* syncGraph({
-      client,
-      inputs,
-      graph,
-      signal: this.signal,
-      state,
-      probeNewPages: probeNewPages2
-    });
+    if (this.signal.aborted) return;
+    try {
+      const inputs = syncInputs(this.config);
+      const { graph, apiToken } = requireCredentials(this.config);
+      const { state, probeNewPages: probeNewPages2 } = resolveState(this.lastState, inputs);
+      const client = createRoamClient({
+        graph,
+        apiToken,
+        // Same object as `state.capabilities`: the client records what the
+        // graph accepted on it, and the state persists that in place.
+        capabilities: state.capabilities,
+        signal: this.signal
+      });
+      await client.probe();
+      if (this.signal.aborted) return;
+      yield* syncGraph({
+        client,
+        inputs,
+        graph,
+        signal: this.signal,
+        state,
+        probeNewPages: probeNewPages2,
+        homeDir: this.homeDir,
+        dataDir: this.dataDir
+      });
+    } catch (error) {
+      if (this.signal.aborted) return;
+      throw error;
+    }
   }
 };
 function requireCredentials(config) {

@@ -15,7 +15,7 @@ import { judgeText } from '../extract/text.ts';
 import { SchemaDriftError } from '../native/db.ts';
 import type { NativeEngine, NativeExtraction } from '../native/engine.ts';
 import { stagingNameFor } from '../native/engine.ts';
-import type { Downloaded } from './fetch.ts';
+import { abortReason, type Downloaded } from './fetch.ts';
 import { type AttachmentKind, extensionKind } from './refs.ts';
 import type { AttachmentRef } from './refs.ts';
 import {
@@ -127,7 +127,7 @@ export async function extractAttachment(
 	const name = withStagingExtension(ref.name, type.extension);
 
 	try {
-		if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+		if (signal.aborted) throw abortReason(signal);
 		const result = await engine.extract({ name, bytes: downloaded.bytes });
 		const verdict = settled(result, kind);
 		if (verdict != null) return verdict;
@@ -137,6 +137,7 @@ export async function extractAttachment(
 			stagedName: await stagingNameFor(downloaded.bytes, name),
 		};
 	} catch (error) {
+		if (signal.aborted) throw abortReason(signal);
 		if (error instanceof SchemaDriftError) throw error;
 		return engineFailure(error, kind);
 	}
@@ -175,11 +176,12 @@ export async function extractStagedAttachment(
 	if (engine == null) return noEngine(kind);
 
 	try {
-		if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+		if (signal.aborted) throw abortReason(signal);
 		const result = await engine.extractStaged(stagedName);
 		if (result == null) return null;
 		return settled(result, kind) ?? { ...notIndexed(kind), stagedName };
 	} catch (error) {
+		if (signal.aborted) throw abortReason(signal);
 		if (error instanceof SchemaDriftError) throw error;
 		return engineFailure(error, kind);
 	}

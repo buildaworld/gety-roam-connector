@@ -78,6 +78,7 @@ export type RoamClientOptions = {
 	apiToken: string;
 	capabilities?: RoamCapabilities;
 	transport?: Transport;
+	signal?: AbortSignal;
 };
 
 export type RoamClient = {

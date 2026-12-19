@@ -128,6 +128,8 @@ function toWirePage(
 type Fake = {
 	transport: Transport;
 	calls: () => number;
+	/** Every URL the connector has requested, in order. */
+	urls: () => string[];
 	/** Every query the connector has sent, in order. */
 	queries: () => string[];
 	/** A poll always starts reading the graph from the beginning. */
@@ -137,9 +139,11 @@ type Fake = {
 function createFake(graph: FakeGraph): Fake {
 	let calls = 0;
 	const queries: string[] = [];
+	const urls: string[] = [];
 
 	const transport: Transport = (url, init) => {
 		calls += 1;
+		urls.push(String(url));
 		const body = JSON.parse(String(init.body ?? '{}')) as {
 			query?: string;
 			args?: (string | number)[];
@@ -176,6 +180,7 @@ function createFake(graph: FakeGraph): Fake {
 	return {
 		transport,
 		calls: () => calls,
+		urls: () => urls,
 		queries: () => queries,
 		beginPoll: () => {},
 	};
@@ -296,6 +301,8 @@ type ConfigOverrides = Partial<{
 	page_mode: string;
 	rescan_interval_polls: number;
 	enable_deletes: boolean;
+	extract_attachments: boolean;
+	ocr_mode: string;
 }>;
 
 function configOf(overrides: ConfigOverrides = {}) {
@@ -1325,7 +1332,7 @@ Deno.test('manifest defaults to attachments off and requires Gety 0.8.0', async 
 	const fields = new Map<string, { id: string; default_value?: unknown }>(
 		manifest.config.fields.map((field: { id: string }) => [field.id, field]),
 	);
-	assertEquals(manifest.version, '0.3.2');
+	assertEquals(manifest.version, '0.3.3');
 	assertEquals(manifest.min_gety_app_version, '0.8.0');
 	assertEquals(fields.get('extract_attachments')?.default_value, false);
 	assertEquals(fields.get('ocr_mode')?.default_value, 'off');
@@ -1660,6 +1667,91 @@ Deno.test('a page that loses a reference is re-read so its target stops claiming
 			);
 			assertEquals(cleaned != null, true);
 			assertEquals((cleaned?.content ?? '').includes('反向链接'), false);
+		},
+	);
+});
+
+Deno.test('excluding daily notes also excludes their attachments from full walks', async () => {
+	const image =
+		'https://firebasestorage.googleapis.com/v0/b/x/o/imgs%2Fapp%2Fdemo%2Fdaily.png';
+	const dailyUid = '09-10-2021';
+	const graph = graphOf([
+		page('p1', 'Regular', [block('b1', 'plain text')]),
+		page(dailyUid, 'September 10th, 2021', [block('b2', `![](${image})`)]),
+	]);
+	await withHarness(
+		graph,
+		{
+			include_daily_notes: false,
+			extract_attachments: true,
+			ocr_mode: 'images',
+		},
+		async ({ run, fake }) => {
+			const result = await run(null);
+			assertEquals(
+				fake.urls().some((url) => url.includes('firebasestorage')),
+				false,
+			);
+			assertEquals(Object.keys(result.state.attachments), []);
+			assertEquals(
+				result.updates.some((update) =>
+					update.kind === 'upsert' &&
+					JSON.stringify(update.doc).includes(dailyUid)
+				),
+				false,
+			);
+		},
+	);
+});
+
+Deno.test('excluding daily notes also excludes their attachments from short polls', async () => {
+	const image =
+		'https://firebasestorage.googleapis.com/v0/b/x/o/imgs%2Fapp%2Fdemo%2Fdaily2.png';
+	const graph = graphOf([
+		page('p1', 'Regular', [block('b1', 'plain text')]),
+	]);
+	await withHarness(
+		graph,
+		{
+			include_daily_notes: false,
+			page_mode: 'new_pages',
+			extract_attachments: true,
+			ocr_mode: 'images',
+		},
+		async ({ run, graph, fake }) => {
+			const first = await run(null);
+			const dailyUid = '09-10-2021';
+			graph.pages.push({
+				...page(dailyUid, 'September 10th, 2021', [
+					block('b2', `![](${image})`),
+				], BASE_TIME + 5_000),
+			});
+			const second = await run(first.state);
+			assertEquals(
+				fake.urls().some((url) => url.includes('firebasestorage')),
+				false,
+			);
+			assertEquals(Object.keys(second.state.attachments), []);
+		},
+	);
+});
+
+Deno.test('an aborted poll returns cleanly without surfacing an error', async () => {
+	const controller = new AbortController();
+	await withHarness(
+		graphOf([page('p1', 'Regular', [block('b1', 'plain text')])]),
+		{},
+		async ({ connector, run }) => {
+			const runtime = connector as unknown as { signal: AbortSignal };
+			runtime.signal = controller.signal;
+			globalThis.fetch = (() => {
+				controller.abort();
+				return Promise.reject(new DOMException('Aborted', 'AbortError'));
+			}) as typeof fetch;
+			// The harness resets the fetch transport in finally; this run must
+			// simply return no frames rather than rejecting.
+			const result = await run(null);
+			assertEquals(result.updates, []);
 		},
 	);
 });

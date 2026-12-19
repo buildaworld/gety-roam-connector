@@ -35,7 +35,7 @@ const INDENTS = Array.from(
 const TASK_PATTERN = /^\{\{\[\[(TODO|DONE)\]\]\}\}\s*/i;
 
 /** `#.bg-red-200`, `#c-aqua`, `#rc-red` — presentation, never content. */
-const STYLE_MACRO_PATTERN = /(^|\s)#(?:\.|\w+-)[\w/-]+/g;
+const STYLE_MACRO_PATTERN = /(^|\s)#(?:\.|(?:r?c|bc|bg|text)-|hover:)[\w/-]+/gi;
 
 const BLOCK_REF_PATTERN = /\(\(([A-Za-z0-9_-]{4,})\)\)/g;
 

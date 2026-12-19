@@ -45,8 +45,9 @@ export const MAX_PAGE_CONTENT_BYTES = 4 * 1024 * 1024;
  * hold the uids this page references, self included).
  * v3: `metadata.block_uids` maps rendered 1-based line numbers to block uids.
  * v4: `((uid))` block references render as their expanded text only.
+ * v5: Roam style-macro stripping only matches presentation prefixes; normal hyphenated tags survive and re-emit once.
  */
-export const PAGE_DOC_VERSION = 4;
+export const PAGE_DOC_VERSION = 5;
 
 /**
  * Cap for the `metadata.block_uids` map, in UTF-8 JSON bytes. Gety 0.8.0

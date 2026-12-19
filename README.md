@@ -111,3 +111,7 @@ deno task check   # 类型检查
 deno task test    # 单元测试
 deno task build   # 构建 dist/main.js
 ```
+
+## License
+
+[MIT](LICENSE) © buildaworld
